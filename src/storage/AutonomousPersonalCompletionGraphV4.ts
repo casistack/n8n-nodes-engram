@@ -457,12 +457,18 @@ export function prepareAutonomousPersonalCompletionGraphCandidateV4(
       attemptHash: input.scope.attemptHash,
       backendNow: input.backendNow,
       previousEpisodeId: input.stagedFresh.episode.previous_episode_uuid,
+      ...(input.scope.resume === true ? { resume: true as const } : {}),
     });
     check();
     if (!request.success) fail('invalid_input');
     const prepared = prepareAutonomousPersonalCaptureSnapshotV4(request.data, snapshot, check);
     check();
-    if (prepared.kind !== 'same_initial_scope_candidate') {
+    if (
+      prepared.kind !==
+      (input.stagedFresh.kind === 'resume_candidate'
+        ? 'same_resume_scope_candidate'
+        : 'same_initial_scope_candidate')
+    ) {
       if (prepared.kind === 'no_write') fail(mapPreparationNoWrite(prepared));
       fail('conflict');
     }

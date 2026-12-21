@@ -66,6 +66,12 @@ import {
 import { parseLosslessAutomaticCaptureGraph } from './LosslessAutomaticCaptureGraph';
 import { getOwnedImmutableGraphData } from './ImmutableGraphSnapshot';
 import { getRegisteredAutonomousPersonalClaimIndexGraphV4 } from './AutonomousPersonalRecordIntegrityV4';
+import { AUTOMATIC_LEDGER_LIMITS } from '../schemas/AutomaticLedgerPrimitives.schema';
+import {
+  AUTONOMOUS_PERSONAL_MAX_ATTEMPT_GENERATION_V4,
+  currentResumeAttemptV4,
+  isVerifiedLeasedResumeV4,
+} from '../schemas/AutonomousPersonalResumeV4.schema';
 
 const MAX_BEGIN_BYTES = 512 * 1024;
 type SnapshotInput = z.infer<
@@ -537,6 +543,8 @@ function makeFence(
   episode: EpisodicNode,
 ): z.infer<typeof AutonomousPersonalCaptureFenceV4OwnedDataSchema> {
   const envelope = own(episode.attributes, AUTONOMOUS_CAPTURE_V3_ENVELOPE_ATTRIBUTE);
+  // Initial leases are generation one / initial / retry zero by the operation schema; a verified
+  // resume lease carries its own generation and claim kind. retryCount is graph-conflict only.
   return AutonomousPersonalCaptureFenceV4OwnedDataSchema.parse({
     version: 4,
     purpose: 'human_turn_memory',
@@ -548,12 +556,120 @@ function makeFence(
     envelopeHash: hashAutomaticCaptureV2(envelope),
     beginCallHash: operation.beginCallHash,
     state: 'leased',
-    generation: 1,
+    generation: operation.lease.claimKind === 'initial' ? 1 : operation.generation,
     token: operation.lease.token,
-    claimKind: 'initial',
+    claimKind: operation.lease.claimKind,
     retryCount: 0,
     planTimestamp: operation.lease.renewedAt,
   });
+}
+
+function expectedReferenceTime(input: SnapshotInput, episode: EpisodicNode): string {
+  return input.request.source.eventTime.mode === 'explicit'
+    ? input.request.source.eventTime.value
+    : episode.created_at;
+}
+
+/** Readback of this attempt's own verified resume lease (distinct from the initial same scope). */
+function sameResumeScopeMatches(
+  input: SnapshotInput,
+  episode: EpisodicNode,
+  operation: Extract<OperationV4, { state: 'leased' }>,
+  expectedDescriptor: ReturnType<typeof compileAutonomousPersonalDescriptorV4>,
+): boolean {
+  if (input.resume !== true || !isVerifiedLeasedResumeV4(operation)) return false;
+  const current = currentResumeAttemptV4(operation);
+  return (
+    current !== undefined &&
+    current.attemptHash === input.attemptHash &&
+    operation.operationId === input.operationId &&
+    operation.identity.sourceId === input.sourceId &&
+    operation.lease.token === input.leaseToken &&
+    operation.beginCallHash === input.stableBeginHash &&
+    operation.createdAt === episode.created_at &&
+    episode.reference_time === expectedReferenceTime(input, episode) &&
+    sameData(operation.descriptor, expectedDescriptor)
+  );
+}
+
+/**
+ * Worker-only verified resume: re-lease the SAME stored operation (operationId, sourceId, stored
+ * source, beginCallHash, descriptor and binding unchanged) after its graph lease expired. The
+ * generation is incremented and a new token minted before any provider work; committed/cancelled
+ * operations are never reopened and the attempt bound is never exceeded.
+ */
+function resumeCandidate(
+  input: SnapshotInput,
+  episode: EpisodicNode,
+  operation: Extract<OperationV4, { state: 'leased' }>,
+  expectedDescriptor: ReturnType<typeof compileAutonomousPersonalDescriptorV4>,
+  check: () => void,
+): AutonomousPersonalCaptureSnapshotPreparationV4 {
+  const stop = (kind: 'conflict' | 'in_progress' | 'capacity' | 'clock_regression') =>
+    noWrite(kind, check);
+  const now = Date.parse(input.backendNow);
+  const verifiedLease =
+    operation.lease.claimKind === 'initial'
+      ? operation.generation === 1 && operation.lastResumeCause === undefined
+      : isVerifiedLeasedResumeV4(operation);
+  if (
+    !verifiedLease ||
+    operation.retryCount !== 0 ||
+    operation.lastRetryCallHash !== undefined ||
+    operation.beginCallHash !== input.stableBeginHash ||
+    operation.createdAt !== episode.created_at ||
+    episode.reference_time !== expectedReferenceTime(input, episode) ||
+    !sameData(operation.descriptor, expectedDescriptor) ||
+    operation.attempts.some((attempt) => attempt.attemptHash === input.attemptHash)
+  )
+    return stop('conflict');
+  if (now < Date.parse(operation.lastObservedAt)) return stop('clock_regression');
+  if (now < Date.parse(operation.lease.expiresAt)) return stop('in_progress');
+  if (operation.generation >= AUTONOMOUS_PERSONAL_MAX_ATTEMPT_GENERATION_V4)
+    return stop('capacity');
+  // Room for this resume attempt and its terminal audit, so resume history is never truncated.
+  if (
+    operation.auditTruncated === true ||
+    operation.attempts.length + 2 > AUTOMATIC_LEDGER_LIMITS.attemptsPerOperation
+  )
+    return stop('capacity');
+  const duration = Math.min(
+    AUTOMATIC_LEDGER_LIMITS.maxLeaseMs,
+    Math.max(
+      operation.descriptor.invocationDeadlineMs + AUTOMATIC_LEDGER_LIMITS.storageGraceMs,
+      AUTOMATIC_LEDGER_LIMITS.minLeaseMs,
+    ),
+  );
+  let resumed: OperationV4;
+  let fence: z.infer<typeof AutonomousPersonalCaptureFenceV4OwnedDataSchema>;
+  try {
+    check();
+    resumed = AutonomousPersonalOperationV4OwnedDataSchema.parse({
+      ...operation,
+      generation: operation.generation + 1,
+      lastObservedAt: input.backendNow,
+      lastResumeCause: 'lease_expired',
+      attempts: [
+        ...operation.attempts,
+        { attemptHash: input.attemptHash, at: input.backendNow, disposition: 'resumed' },
+      ],
+      lease: {
+        token: input.leaseToken,
+        acquiredAt: input.backendNow,
+        renewedAt: input.backendNow,
+        expiresAt: new Date(now + duration).toISOString(),
+        claimKind: 'resume',
+      },
+    });
+    if (resumed.state !== 'leased' || !isVerifiedLeasedResumeV4(resumed)) return stop('conflict');
+    if (!projectAutonomousPersonalTerminalReserveV4(resumed).withinLimit) return stop('capacity');
+    fence = makeFence(resumed, episode);
+    check();
+  } catch (error) {
+    check();
+    return stop(isBoundedResourceFailure(error) ? 'capacity' : 'conflict');
+  }
+  return outputData({ kind: 'resume_candidate', episode, operation: resumed, fence }, check);
 }
 
 function sameScopeMatches(
@@ -781,6 +897,7 @@ export function prepareAutonomousPersonalCaptureSnapshotV4(
   if (operationCandidate && !source) return stop('conflict');
 
   if (source) {
+    if (!operationCandidate && requestInput.resume === true) return stop('conflict');
     if (!operationCandidate) {
       try {
         check();
@@ -869,6 +986,41 @@ export function prepareAutonomousPersonalCaptureSnapshotV4(
       if (Date.parse(requestInput.backendNow) < Date.parse(operation.lastObservedAt)) {
         return stop('clock_regression');
       }
+      if (operation.state === 'leased' && requestInput.resume === true) {
+        // Distinct verified resume variant (worker scope only); the initial branch below is unchanged.
+        if (operation.lease.token !== requestInput.leaseToken) {
+          try {
+            return resumeCandidate(requestInput, source, operation, descriptor, check);
+          } catch (error) {
+            check();
+            return stop(isBoundedResourceFailure(error) ? 'capacity' : 'conflict');
+          }
+        }
+        if (!sameResumeScopeMatches(requestInput, source, operation, descriptor))
+          return stop('conflict');
+        try {
+          if (!projectAutonomousPersonalTerminalReserveV4(operation).withinLimit) {
+            return stop('capacity');
+          }
+          check();
+          if (Date.parse(requestInput.backendNow) >= Date.parse(operation.lease.expiresAt)) {
+            return stop('resume_available');
+          }
+          return outputData(
+            {
+              kind: 'same_resume_scope_candidate',
+              episode: source,
+              operation,
+              fence: makeFence(operation, source),
+            },
+            check,
+          );
+        } catch (error) {
+          check();
+          return stop(isBoundedResourceFailure(error) ? 'capacity' : 'conflict');
+        }
+      }
+      if (requestInput.resume === true) return stop('conflict');
       if (operation.state === 'leased') {
         if (operation.lease.token !== requestInput.leaseToken) return stop('conflict');
         if (sameScopeMatches(requestInput, source, operation, descriptor)) {
@@ -909,6 +1061,7 @@ export function prepareAutonomousPersonalCaptureSnapshotV4(
     }
 
     if (
+      requestInput.resume === true ||
       source.uuid === requestInput.sourceId ||
       operation.operationId === requestInput.operationId ||
       (operation.state === 'leased' && operation.lease.token === requestInput.leaseToken)
@@ -923,7 +1076,7 @@ export function prepareAutonomousPersonalCaptureSnapshotV4(
     }
   }
 
-  if (operationCandidate) return stop('conflict');
+  if (operationCandidate || requestInput.resume === true) return stop('conflict');
 
   const requestedIds = new Set([requestInput.sourceId, requestInput.operationId]);
   let globalIdExists = requestInput.sourceId === requestInput.operationId;

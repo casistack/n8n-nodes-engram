@@ -23,8 +23,8 @@ const canonicalUtcMilliseconds = z
     return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
   });
 
-/** Strict fence consistency DATA for an initial generation-one V4 lease. */
-export const AutonomousPersonalCaptureFenceV4OwnedDataSchema = z
+/** Strict fence consistency DATA for an initial generation-one V4 lease (unchanged). */
+const initialFenceV4 = z
   .object({
     version: z.literal(4),
     purpose: z.literal('human_turn_memory'),
@@ -43,6 +43,25 @@ export const AutonomousPersonalCaptureFenceV4OwnedDataSchema = z
     planTimestamp: canonicalUtcMilliseconds,
   })
   .strict();
+
+/**
+ * Highest V4 worker attempt generation: one initial attempt plus at most three verified
+ * resumes. Generation records the attempt; graph-conflict retryCount stays zero.
+ */
+export const AUTONOMOUS_PERSONAL_MAX_ATTEMPT_GENERATION_V4 = 4;
+
+/** Distinct verified-resume fence: same operation/source, a new generation and token. */
+const resumeFenceV4 = initialFenceV4
+  .extend({
+    generation: z.number().int().min(2).max(AUTONOMOUS_PERSONAL_MAX_ATTEMPT_GENERATION_V4),
+    claimKind: z.literal('resume'),
+  })
+  .strict();
+
+export const AutonomousPersonalCaptureFenceV4OwnedDataSchema = z.union([
+  initialFenceV4,
+  resumeFenceV4,
+]);
 
 export type AutonomousPersonalCaptureFenceV4 = z.infer<
   typeof AutonomousPersonalCaptureFenceV4OwnedDataSchema
@@ -64,7 +83,7 @@ const claimedProjection = z
     operationId: uuid,
     descriptorHash: hash64,
     sourcePersistence: z.literal('persisted'),
-    claimKind: z.literal('initial'),
+    claimKind: z.enum(['initial', 'resume']),
     ...noFirstCommitPermission,
   })
   .strict();

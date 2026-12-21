@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { wrapDeferredWorkerConfig } from '../deferred/DeferredWorkerConfigHook';
 import type { IExecuteFunctions } from 'n8n-workflow';
 import { hashAutomaticCaptureV2 } from '../schemas/AutomaticCapture.schema';
 import {
@@ -212,14 +213,20 @@ export async function readNativeAutonomousPersonalCaptureRuntimeProviderV4(
 export async function readNativeAutonomousPersonalCaptureConfigV4(
   ctx: IExecuteFunctions,
 ): Promise<AutonomousPersonalCaptureNativeConfigV4> {
-  return readNativeAutonomousPersonalCaptureConfigInternalV4(ctx, false);
+  return wrapDeferredWorkerConfig(
+    ctx,
+    await readNativeAutonomousPersonalCaptureConfigInternalV4(ctx, false),
+  );
 }
 
 /** A1-only reader: a known route may be recorded without a usable API key. */
 export async function readNativeAutonomousPersonalCaptureProviderConfigV4(
   ctx: IExecuteFunctions,
 ): Promise<AutonomousPersonalCaptureNativeConfigV4> {
-  return readNativeAutonomousPersonalCaptureConfigInternalV4(ctx, true);
+  return wrapDeferredWorkerConfig(
+    ctx,
+    await readNativeAutonomousPersonalCaptureConfigInternalV4(ctx, true),
+  );
 }
 
 async function readNativeAutonomousPersonalCaptureConfigInternalV4(

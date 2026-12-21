@@ -51,7 +51,16 @@ import {
   getAutomaticClaimReadScopeRemaining,
   type AutomaticClaimReadScope,
 } from '../storage/AutomaticClaimReadScope';
-import { assertAutomaticLedgerSourceIntegrity } from '../storage/AutomaticIdentity';
+import {
+  assertAutomaticBindingIdentity,
+  assertAutomaticLedgerSourceIntegrity,
+} from '../storage/AutomaticIdentity';
+import type { DeferredSnapshotTokenV1 } from '../storage/DeferredSnapshotToken';
+import {
+  consumeDeferredReadGrantSessionV1,
+  type ConsumedDeferredGrant,
+} from '../deferred/DeferredReadGrant';
+import { isJournalSession, type JournalSession } from '../deferred/JournalSession';
 import {
   AutonomousPersonalRecordIntegrityV4Error,
   createIntegrityCheckedAutonomousPersonalClaimIndexV4,
@@ -96,8 +105,14 @@ interface ParentReaderRecord {
   readonly index: AutonomousPersonalClaimIndexV4;
   readonly graph: GraphData;
   readonly backendNow: string;
-  readonly origin: AutonomousPersonalNativeOriginV4;
-  readonly config: AutonomousPersonalNativeMemoryConfigV4;
+  /** null for a deferred reader: no V4 lineage/origin is manufactured. */
+  readonly origin: AutonomousPersonalNativeOriginV4 | null;
+  readonly config: Pick<
+    AutonomousPersonalNativeMemoryConfigV4,
+    'namespace' | 'storeHash' | 'issuer' | 'actorReference'
+  >;
+  /** Deferred readers only: the fresh binding verified on this reader's snapshot. */
+  readonly deferredBinding?: DeferredReaderBindingV4;
   readonly work: AutonomousPersonalTypedSyntaxWorkV1;
   readonly check: () => void;
   readonly scope: AutomaticClaimReadScope;
@@ -570,6 +585,7 @@ export function getAutonomousPersonalMemoryParentReceiptSummaryV4(
   if (!record) return null;
   try {
     record.check();
+    if (record.origin === null) return null; // deferred reader: no V4 origin, no creation summary
     const summary = projectAutonomousPersonalCaptureReceiptSummaryV4(
       record.origin.terminalReceipt,
       record.check,
@@ -742,7 +758,7 @@ export function readAutonomousPersonalMemoryParentQualifiedClaimCandidateV4(
         proof.reviewState !== 'accepted' ||
         proof.storeHash !== config.storeHash ||
         proof.namespace !== config.namespace ||
-        proof.subjectId !== origin.identity.binding.subjectId
+        proof.subjectId !== readerBinding(origin, record).subjectId
       ) {
         return null;
       }
@@ -763,7 +779,7 @@ export function readAutonomousPersonalMemoryParentQualifiedClaimCandidateV4(
         operation.identity.namespace !== config.namespace ||
         operation.identity.issuer !== config.issuer ||
         operation.identity.actorReference !== config.actorReference ||
-        !same(operation.identity.binding, origin.identity.binding) ||
+        !same(operation.identity.binding, readerBinding(origin, record)) ||
         source.review_status !== 'accepted' ||
         source.trust_level !== operation.descriptor.requestedTrustLevel
       ) {
@@ -893,9 +909,314 @@ export function readAutonomousPersonalMemoryParentQualifiedClaimCandidateV4(
   }
 }
 
+interface DeferredReaderBindingV4 {
+  readonly bindingId: string;
+  readonly revision: number;
+  readonly subjectId: string;
+  readonly fingerprint: string;
+}
+
+function readerBinding(
+  origin: AutonomousPersonalNativeOriginV4 | null,
+  record: ParentReaderRecord,
+): DeferredReaderBindingV4 {
+  if (origin) return origin.identity.binding;
+  if (!record.deferredBinding) throw new ParentReject('invalid_snapshot');
+  return record.deferredBinding;
+}
+
 function processMemoryParentSyntaxV1<T>(
   body: () => T,
   work: unknown = currentAutonomousPersonalExecutionScopeWorkV1(),
 ): T {
   return work ? runCurrentAutonomousPersonalExecutionScopeSyntaxSpanV1(work, body) : body();
+}
+
+// --- Deferred memory reader (opt-in; TS port of the qualified candidate23 split reader). ---
+// The reader is opened only by consuming an opaque one-use backend read GRANT (no caller authority DATA is accepted; no
+// V4 lineage/origin is manufactured: origin null). The longest graph-lock hold carries at most the journal work of the
+// start hold, while keeping ONE full checked snapshot per load:
+//   H1  = this reader's V3 snapshot; `hooks.start(graph)` runs inside it (authority on THIS snapshot). The storage passes
+//         a branded one-use token of the exact bytes this snapshot verified.
+//   H2  = storage.readUnchangedSnapshotV1(token, ...): same queue + persist lock; runs ONLY when the store file is
+//         byte-identical to H1's verified bytes. Inside: `hooks.issue()` and the one-use CONSUME with the same journal
+//         session, then the owner-store check; the session is ended and reaped before the hold returns.
+//   H2' = only if H2 reports changed/unavailable: a full V3 snapshot whose hook runs `hooks.issue(graph)` (authority
+//         equality re-check on the FRESH snapshot, then issue) and the consume; the reader is then built from H2'.
+// Post-snapshot steps (schema parse, integrity-checked claim index, ledger-source integrity, binding identity on the
+// snapshot actually used) are unchanged. Hook errors are rethrown unchanged; consume failures keep their reasons.
+
+export interface AutonomousPersonalMemoryDeferredReaderHooksV4 {
+  readonly start: (graph: GraphData) => void;
+  readonly issue: (graph?: GraphData) => unknown;
+}
+
+export interface AutonomousPersonalMemoryDeferredReaderResourcesV4 extends AutonomousPersonalMemoryParentReaderV4Resources {
+  readonly currentPolicy: string;
+  readonly journalSession: unknown;
+}
+
+interface DeferredCheckState extends CheckState {
+  prepareError?: { readonly error: unknown };
+}
+
+type DeferredSnapshotReader = (
+  scope: AutomaticClaimReadScope,
+  underLock?: (graph: GraphData, token: DeferredSnapshotTokenV1) => void,
+) => Promise<unknown>;
+type DeferredUnchangedReader = (
+  token: DeferredSnapshotTokenV1,
+  hook: () => unknown,
+) => Promise<unknown>;
+
+async function openDeferredSplitInnerV4(
+  storageOwner: object,
+  hooks: unknown,
+  resourcesValue: unknown,
+  state: DeferredCheckState,
+): Promise<AutonomousPersonalMemoryParentOpenV4Result> {
+  if (
+    !isObject(hooks) ||
+    typeof (hooks as AutonomousPersonalMemoryDeferredReaderHooksV4).start !== 'function' ||
+    typeof (hooks as AutonomousPersonalMemoryDeferredReaderHooksV4).issue !== 'function'
+  )
+    return reject('invalid_configuration');
+  const { start, issue } = hooks as AutonomousPersonalMemoryDeferredReaderHooksV4;
+  let scope: unknown;
+  let suppliedWork: unknown;
+  let trusted: unknown;
+  let policy: unknown;
+  let session: unknown;
+  try {
+    if (!isObject(resourcesValue)) return reject('invalid_configuration');
+    const resources = resourcesValue as AutonomousPersonalMemoryDeferredReaderResourcesV4;
+    scope = resources.scope;
+    suppliedWork = resources.work;
+    trusted = resources.check;
+    policy = resources.currentPolicy;
+    session = resources.journalSession;
+  } catch {
+    return reject('invalid_configuration');
+  }
+  const view = readWork(suppliedWork);
+  if (
+    typeof trusted !== 'function' ||
+    !view ||
+    !isObject(scope) ||
+    getAutomaticClaimReadScopeRemaining(scope as AutomaticClaimReadScope) === null ||
+    !isJournalSession(session)
+  ) {
+    return reject('invalid_configuration');
+  }
+  const readScope = scope as AutomaticClaimReadScope;
+  const configuredWork = currentAutonomousPersonalExecutionScopeWorkV1();
+  const ownedWork: AutonomousPersonalTypedSyntaxWorkV1 =
+    configuredWork !== undefined && configuredWork === suppliedWork
+      ? configuredWork
+      : Object.freeze({
+          absoluteMonotonicDeadlineMs: view.deadline,
+          signal: view.signal,
+        });
+  const stickyCheck = createStickyCheck(state, view, readScope, trusted as () => void);
+  const counter: ParentReaderCounter = {
+    remaining: CANDIDATE_READ_LIMIT,
+    bytesRemaining: CANDIDATE_AGGREGATE_BYTES,
+    stopReason: null,
+    preimageRemaining: ROW_PREIMAGE_AGGREGATE_BYTES,
+    rowHashes: new Map(),
+  };
+  const check = () => {
+    stickyCheck();
+    if (counter.stopReason !== null) reject('resource_exhausted');
+  };
+  check();
+  const readSnapshot = (storageOwner as { readCompositionalRetrievalSnapshotV3?: unknown })
+    .readCompositionalRetrievalSnapshotV3 as DeferredSnapshotReader | undefined;
+  const readUnchanged = (storageOwner as { readUnchangedSnapshotV1?: unknown })
+    .readUnchangedSnapshotV1 as DeferredUnchangedReader | undefined;
+  if (typeof readSnapshot !== 'function' || typeof readUnchanged !== 'function')
+    return reject('unsupported_mode');
+
+  let authority: ConsumedDeferredGrant['authority'] | undefined;
+  let hookFailed = false;
+  let hookError: unknown;
+  let consumeReason: Reason | null = null;
+  const hookCall = <T>(fn: () => T): T => {
+    try {
+      return fn();
+    } catch (error) {
+      hookFailed = true;
+      hookError = error;
+      state.prepareError = { error };
+      throw error;
+    }
+  };
+  // issue + consume (+ owner-store check) with the hold's session; the session is ended + reaped before return.
+  const issueAndConsume = (graph: GraphData | undefined): void => {
+    try {
+      const grant = hookCall(() => (graph === undefined ? issue() : issue(graph)));
+      try {
+        authority = consumeDeferredReadGrantSessionV1(
+          storageOwner,
+          grant,
+          policy,
+          session,
+        ).authority;
+      } catch (error) {
+        consumeReason =
+          (error as { grantUnknown?: unknown })?.grantUnknown === true
+            ? 'invalid_configuration'
+            : 'authority_changed';
+        throw error;
+      }
+      const ownerStore = (
+        storageOwner as { getNativeAutomaticCaptureStoreIdentityV4: () => unknown }
+      ).getNativeAutomaticCaptureStoreIdentityV4();
+      if (typeof ownerStore !== 'string' || ownerStore !== authority.store) {
+        consumeReason = 'authority_changed';
+        throw new Error('deferred grant owner');
+      }
+    } finally {
+      (session as JournalSession).finish(view.deadline);
+    }
+  };
+  const settle = (error: unknown): never => {
+    if (hookFailed) throw hookError;
+    if (consumeReason !== null) return reject(consumeReason);
+    check();
+    return mapFailure(state, error, 'storage_unavailable');
+  };
+
+  // ---- H1: the full checked snapshot + start
+  let token: DeferredSnapshotTokenV1 | undefined;
+  let raw: unknown;
+  try {
+    raw = await readSnapshot.call(storageOwner, readScope, (owned, verified) => {
+      hookCall(() => start(owned));
+      token = verified;
+    });
+  } catch (error) {
+    return settle(error);
+  }
+  if (hookFailed) throw hookError; // V3 maps callback errors to a failure value; the original error wins
+  check();
+  if (isObject(raw) && (raw as { status?: unknown }).status === 'snapshot') {
+    if (token === undefined) return reject('invalid_snapshot');
+    // ---- H2: byte-identical revalidation hold + issue + consume
+    let second: unknown;
+    try {
+      second = await readUnchanged.call(storageOwner, token, () => issueAndConsume(undefined));
+    } catch (error) {
+      return settle(error);
+    }
+    check();
+    if (!isObject(second) || (second as { status?: unknown }).status !== 'unchanged') {
+      if (authority !== undefined) return reject('invalid_snapshot');
+      // ---- H2': the store changed (or the cheap hold was unavailable): fresh full snapshot
+      try {
+        raw = await readSnapshot.call(storageOwner, readScope, (owned) => issueAndConsume(owned));
+      } catch (error) {
+        return settle(error);
+      }
+      if (hookFailed) throw hookError;
+      if (consumeReason !== null) return reject(consumeReason);
+      check();
+    }
+  }
+  const parsedSnapshot = processMemoryParentSyntaxV1(() =>
+    CompositionalRetrievalSnapshotV3Schema.safeParse(raw),
+  );
+  raw = undefined;
+  if (!parsedSnapshot.success) return reject('invalid_snapshot');
+  const snapshot = parsedSnapshot.data;
+  if (snapshot.status !== 'snapshot') return mapSnapshotFailure(snapshot);
+  const consumed = authority as ConsumedDeferredGrant['authority'] | undefined;
+  if (consumed === undefined) return reject('invalid_snapshot');
+  check();
+  let index: AutonomousPersonalClaimIndexV4;
+  let graph: GraphData;
+  try {
+    ({ index, graph } = processMemoryParentSyntaxV1(() => {
+      const checkedIndex = createIntegrityCheckedAutonomousPersonalClaimIndexV4(
+        snapshot.graph,
+        ownedWork,
+        check,
+      );
+      check();
+      const checkedGraph = getAutonomousPersonalClaimIndexGraphV4(checkedIndex);
+      check();
+      return { index: checkedIndex, graph: checkedGraph };
+    }));
+    processMemoryParentSyntaxV1(() => assertAutomaticLedgerSourceIntegrity(graph, check));
+    check();
+  } catch (error) {
+    return mapFailure(state, error, 'invalid_snapshot');
+  }
+  const backendNow = snapshot.backendNow;
+  const binding: DeferredReaderBindingV4 = Object.freeze({
+    bindingId: consumed.bindingId,
+    revision: consumed.revision,
+    subjectId: consumed.subjectId,
+    fingerprint: consumed.fingerprint,
+  });
+  try {
+    processMemoryParentSyntaxV1(() =>
+      assertAutomaticBindingIdentity(
+        graph,
+        consumed.namespace,
+        consumed.issuer,
+        consumed.actor,
+        { ...binding },
+        check,
+      ),
+    );
+    check();
+  } catch (error) {
+    return mapFailure(state, error, 'authority_changed');
+  }
+  check();
+  const reader = Object.freeze(
+    Object.create(null),
+  ) as PrivateAutonomousPersonalMemoryParentReaderV4;
+  const owned = recordsByOwner.get(storageOwner) ?? new WeakMap<object, ParentReaderRecord>();
+  owned.set(
+    reader,
+    Object.freeze({
+      index,
+      graph,
+      backendNow,
+      origin: null,
+      config: Object.freeze({
+        namespace: consumed.namespace,
+        storeHash: consumed.store,
+        issuer: consumed.issuer,
+        actorReference: consumed.actor,
+      }),
+      deferredBinding: binding,
+      work: ownedWork,
+      check,
+      scope: readScope,
+      counter,
+    }),
+  );
+  recordsByOwner.set(storageOwner, owned);
+  return Object.freeze({ kind: 'reader_ready' as const, reader });
+}
+
+/** Opt-in deferred memory only. Default memory never calls this. */
+export async function openAutonomousPersonalMemoryDeferredReaderSplitV4(
+  storageOwner: object,
+  hooks: AutonomousPersonalMemoryDeferredReaderHooksV4,
+  resources: AutonomousPersonalMemoryDeferredReaderResourcesV4,
+): Promise<AutonomousPersonalMemoryParentOpenV4Result> {
+  const state: DeferredCheckState = { failed: false, failure: undefined };
+  try {
+    if (!isObject(storageOwner)) return rejected('unsupported_mode');
+    return await openDeferredSplitInnerV4(storageOwner, hooks, resources, state);
+  } catch (error) {
+    if (state.failed) throw state.failure;
+    if (error instanceof ParentReject) return rejected(error.reason);
+    if (state.prepareError !== undefined && state.prepareError.error === error) throw error;
+    return rejected('invalid_snapshot');
+  }
 }

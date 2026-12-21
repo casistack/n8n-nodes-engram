@@ -11,6 +11,7 @@ import * as StorageFactory from '../../../src/storage/StorageFactory';
 import * as Helpers from '../../../src/utils/helpers';
 import { embeddedAutomaticCaptureStoreHash } from '../../../src/storage/AutomaticCaptureStore';
 import { seedAutomaticCaptureSubject } from '../../helpers/automaticCaptureBackend';
+import { DEFERRED_SIDECAR_SUFFIX } from '../../../src/storage/DeferredSidecarGuard';
 
 const WORKFLOW = 'synthetic-native-memory-owner';
 
@@ -153,6 +154,22 @@ describe('native Memory replay-safe supplyData admission and wiring', () => {
       await expect(supply()).rejects.toThrow(/unsupported_configuration/u);
       expect(getParameter).not.toHaveBeenCalled();
       assertNoSideEffects(before);
+    },
+  );
+
+  // R67 regression: the deferred route must not resolve parameters before raw lifecycle admission,
+  // including when a deferred journal exists beside the store.
+  it.each([null, 'unknown', '={{ "replaySafeV2" }}'])(
+    'rejects raw lifecycle %p before deferred routing even with a deferred journal present',
+    async (value) => {
+      parameters.automaticCaptureLifecycle = value;
+      const journal = persistPath + DEFERRED_SIDECAR_SUFFIX;
+      fs.writeFileSync(journal, '');
+      const before = fs.readFileSync(persistPath, 'utf8');
+      await expect(supply()).rejects.toThrow(/unsupported_configuration/u);
+      expect(getParameter).not.toHaveBeenCalled();
+      assertNoSideEffects(before);
+      expect(fs.readFileSync(journal, 'utf8')).toBe('');
     },
   );
 

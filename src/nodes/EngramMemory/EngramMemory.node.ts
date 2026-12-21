@@ -2,6 +2,12 @@ import { readNativeDiagnosticsEnabled } from '../../utils/NativeMemoryObservabil
 import { readNativeAutonomousPersonalExecutionBudgetV1 } from '../../utils/autonomousPersonalExecutionBudget';
 import { readNativeAutonomousPersonalStatementContextV1 } from '../../utils/autonomousPersonalStatementContext';
 import { runAutonomousPersonalMemoryPreparationV1 } from '../../utils/AutonomousPersonalMemoryExecutionEntryV1';
+import {
+  memoryRoute,
+  supplyDeferredMemory,
+  supplyConversation,
+} from '../../deferred/DeferredMemory';
+import { deferredMemoryNodeProperties } from '../../deferred/DeferredNodeProperties';
 import { currentAutonomousPersonalExecutionScopeWorkV1 } from '../../storage/AutonomousPersonalExecutionScopeV1';
 import { advancedExtractionProperties, readExtractionPolicy } from '../../utils/advancedExtraction';
 import { automaticMemoryProperties, readAutomaticRuntime } from '../../utils/automaticMemory';
@@ -955,6 +961,7 @@ export class EngramMemory implements INodeType {
         description: 'Where to store the knowledge graph data',
       },
       customStoragePathProperty,
+      ...deferredMemoryNodeProperties,
       // Context Window
       {
         ...contextWindowLengthProperty,
@@ -1723,6 +1730,22 @@ export class EngramMemory implements INodeType {
   };
 
   async supplyData(this: IExecuteFunctions, itemIndex: number): Promise<SupplyData> {
+    // A non-admitted raw lifecycle is refused before any parameter is resolved (unchanged ordering).
+    const rawLifecycle = this.getNode().parameters?.automaticCaptureLifecycle;
+    if (rawLifecycle !== undefined && rawLifecycle !== 'legacy' && rawLifecycle !== 'replaySafeV2')
+      throw new Error('Engram replay-safe memory: unsupported_configuration');
+    // Deferred memory is opt-in; a store with deferred data refuses the existing path instead of omitting it.
+    if (
+      this.getNode().parameters.requireEngramAuthorisation === true &&
+      (itemIndex !== 0 ||
+        !['conversation', 'deferred'].includes(
+          String(this.getNode().parameters.deferredMemoryMode),
+        ))
+    )
+      throw Error('Authorised Memory requires one deferred item');
+    if (this.getNode().parameters?.deferredMemoryMode === 'conversation')
+      return supplyConversation(this, itemIndex);
+    if (memoryRoute(this, itemIndex) === 'deferred') return supplyDeferredMemory(this, itemIndex);
     return runAutonomousPersonalMemoryPreparationV1(this, itemIndex, (registerFailureCleanup) =>
       supplyMemoryDataWithinPreparationV1.call(this, itemIndex, registerFailureCleanup),
     );

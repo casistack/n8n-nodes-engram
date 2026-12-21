@@ -278,6 +278,47 @@ function assertBindingSubject(entity: EntityNode | undefined, namespace: string)
   return entity;
 }
 
+/**
+ * plan087 R88. Proves, from the CURRENT active binding record alone, the exact reference that the same binding carried
+ * at an earlier revision. Read-only; never trusts a caller-supplied historical value.
+ *
+ * A record is created at revision 1 with one `create` audit entry, and every reassignment appends exactly one
+ * `reassign` entry (with `previousSubjectId`) and increments the revision; revocation is terminal. So an ACTIVE record
+ * has `audit.length === revision`, `audit[0]` is `create` and every later entry is `reassign`. Revision h then had
+ * subject `audit[h].previousSubjectId` and the fingerprint recomputed from the first h audit entries. The current
+ * fingerprint is recomputed too. Returns null for anything else (revoked, inconsistent chain, h not strictly
+ * earlier).
+ */
+export function deriveAutomaticBindingHistoricalReference(
+  record: AutomaticBindingRecord,
+  revision: number,
+): { bindingId: string; revision: number; subjectId: string; fingerprint: string } | null {
+  const parsed = StrictBindingRecordSchema.safeParse(record);
+  if (!parsed.success) return null;
+  const current = parsed.data;
+  if (
+    current.state !== 'active' ||
+    !Number.isInteger(revision) ||
+    revision < 1 ||
+    revision >= current.revision ||
+    current.audit.length !== current.revision ||
+    current.audit[0]!.action !== 'create' ||
+    current.audit.slice(1).some((entry) => entry.action !== 'reassign' || !entry.previousSubjectId)
+  )
+    return null;
+  const { fingerprint: currentFingerprint, ...currentBody } = current;
+  if (bindingFingerprint(currentBody) !== currentFingerprint) return null;
+  const subjectId = current.audit[revision]!.previousSubjectId!;
+  const fingerprint = bindingFingerprint({
+    ...currentBody,
+    subjectId,
+    revision,
+    state: 'active',
+    audit: current.audit.slice(0, revision),
+  });
+  return { bindingId: current.bindingId, revision, subjectId, fingerprint };
+}
+
 export function assertAutomaticBindingIdentity(
   graph: GraphData,
   namespace: string,
@@ -1652,4 +1693,31 @@ export function prepareAutomaticImport(incoming: GraphData, existing: GraphData)
     return protectAutomaticEpisode({ ...validatedIncoming, attributes });
   });
   return { ...incoming, entities, episodes };
+}
+
+// Offline queued-work review only. Never use a historical ref to authorise a reader or worker.
+export function retiredQueuedReference(record: AutomaticBindingRecord, revision: number) {
+  if (record.state === 'active') return deriveAutomaticBindingHistoricalReference(record, revision);
+  const { fingerprint, ...body } = StrictBindingRecordSchema.parse(record);
+  if (
+    body.state !== 'revoked' ||
+    bindingFingerprint(body) !== fingerprint ||
+    body.audit.length !== body.revision ||
+    body.audit[body.revision - 1]?.action !== 'revoke'
+  )
+    return null;
+  const prior = withFingerprint({
+    ...body,
+    state: 'active',
+    revision: body.revision - 1,
+    audit: body.audit.slice(0, -1),
+  });
+  if (revision !== prior.revision)
+    return deriveAutomaticBindingHistoricalReference(prior, revision);
+  return {
+    bindingId: prior.bindingId,
+    revision,
+    subjectId: prior.subjectId,
+    fingerprint: prior.fingerprint,
+  };
 }

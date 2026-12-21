@@ -34,6 +34,22 @@ import {
 import { createHash } from 'crypto';
 
 import { createStorage } from '../../storage/StorageFactory';
+import type { GraphologyStorage } from '../../storage/GraphologyStorage';
+import { admitDeferredStore } from '../../deferred/DeferredAdmission';
+import {
+  activationRoute,
+  admitDeferredCapture,
+  isDeferredCaptureSelected,
+  isDeferredWorkerSelected,
+  runDeferredWorker,
+  DeferredWorkerRevokedError,
+} from '../../deferred/DeferredCapture';
+import { readDeferredPythonPath } from '../../deferred/DeferredMemory';
+import {
+  DEFERRED_STORE_RESOURCE,
+  deferredAdminNodeProperties,
+  executeDeferredStoreOperation,
+} from '../../deferred/DeferredNodeProperties';
 import type { EpisodeFilterOptions } from '../../storage/IGraphStorage';
 import {
   ImportGraphDataSchema,
@@ -150,6 +166,7 @@ export class EngramAdmin implements INodeType {
     ],
     properties: [
       ...automaticAdminProperties,
+      ...deferredAdminNodeProperties,
       {
         ...automaticProfileProperty,
         displayOptions: { show: { '@version': [3], resource: ['extractionQueue'] } },
@@ -206,6 +223,11 @@ export class EngramAdmin implements INodeType {
             name: 'Analysis',
             value: 'analysis',
             description: 'Community detection and graph analysis',
+          },
+          {
+            name: 'Deferred Store',
+            value: 'deferredStore',
+            description: 'Export, check, quarantine, restore and recover deferred memory stores',
           },
         ],
         default: 'monitoring',
@@ -1265,11 +1287,27 @@ async function executeAdminCore(
 ): Promise<INodeExecutionData[][]> {
   markCurrentAutonomousPersonalExecutionStageV1('initialize');
   const items = this.getInputData();
+  if (
+    this.getNode().parameters.requireEngramAuthorisation === true &&
+    (items.length !== 1 || !isDeferredCaptureSelected(this))
+  )
+    throw Error('Authorised Capture requires one deferred item');
   const backend = this.getNodeParameter('backend', 0, 'embedded') as string;
   const resource = this.getNodeParameter('resource', 0, 'monitoring') as string;
   const operation = this.getNodeParameter('operation', 0) as string;
   if (safe && this.getNode().parameters?.automaticPreferenceInterpreter !== 'autonomousPersonalV1')
     readReplaySafeHumanCaptureRequest(this, 0);
+
+  // Deferred store lifecycle runs without opening the graph store, so an interrupted operation stays recoverable.
+  if (resource === DEFERRED_STORE_RESOURCE) {
+    const output: INodeExecutionData[] = [];
+    for (let i = 0; i < items.length; i++)
+      output.push({
+        json: await executeDeferredStoreOperation(this, operation, i),
+        pairedItem: { item: i },
+      });
+    return [output];
+  }
 
   let storage;
   let diagnosticsContext: DiagnosticsContext;
@@ -1364,6 +1402,36 @@ async function executeAdminCore(
       try {
         const beforeLength = returnData.length;
 
+        // Deferred memory (opt-in). Unsupported backend refused before any journal process or acknowledgement;
+        // an activated embedded store refuses every non-deferred operation.
+        const deferredPath =
+          diagnosticsContext.backend === 'embedded' &&
+          typeof diagnosticsContext.persistPath === 'string' &&
+          diagnosticsContext.persistPath.length > 0
+            ? diagnosticsContext.persistPath
+            : null;
+        if (deferredPath === null) {
+          if (isDeferredCaptureSelected(this) || isDeferredWorkerSelected(this))
+            throw new Error('Deferred capture requires the embedded backend');
+        } else {
+          const deferredRoute = activationRoute(this, deferredPath);
+          if (deferredRoute !== 'legacy') {
+            const admitted = await admitDeferredStore({
+              config: { mode: 'deferred', pythonPath: readDeferredPythonPath(this) as string },
+              backend: 'embedded',
+              persistPath: deferredPath,
+            });
+            if (!admitted) throw new Error('Deferred capture is disabled');
+            const owner = storage as GraphologyStorage;
+            const json =
+              deferredRoute === 'deferred'
+                ? await admitDeferredCapture(this, owner, admitted)
+                : await runDeferredWorker(this, owner, admitted);
+            returnData.push({ json: json as unknown as IDataObject, pairedItem: { item: i } });
+            continue;
+          }
+        }
+
         if (resource === 'automaticMemory') {
           const result = await executeAutomaticAdmin(
             this,
@@ -1406,6 +1474,18 @@ async function executeAdminCore(
           }
         }
       } catch (error: unknown) {
+        if (safe && error instanceof DeferredWorkerRevokedError) {
+          stoppedData.push({
+            json: {
+              protocol: 'lab-native-worker-1',
+              jobStatus: 'binding_revoked',
+              should_process: false,
+              retryable: false,
+            },
+            pairedItem: { item: i },
+          });
+          continue;
+        }
         if (safe) {
           stoppedData.push({
             json:
@@ -2247,6 +2327,7 @@ async function executePortability(
   if (operation === 'export') {
     const groupId = (ctx.getNodeParameter('groupIdFilter', i, '') as string).trim();
     const maxExportItems = ctx.getNodeParameter('maxExportItems', i, 0) as number;
+    await storage.assertCompleteGraphExport?.('graph export');
     const data = await storage.exportGraph(groupId || undefined);
     const totalItems = countGraphItems(data);
 

@@ -21,6 +21,7 @@ type HostLifecycleProfileV4 = {
 const HOST_CORE_VERSIONS_V4: Readonly<Record<string, string>> = Object.freeze({
   '2.12.3': '2.12.0',
   '2.44.6': '2.44.4',
+  '3.6.4': '3.6.4',
 });
 
 const registeredFinalizersV4 = new WeakMap<object, HostLifecycleBindingV4>();

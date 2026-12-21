@@ -201,6 +201,12 @@ import type {
 } from '../schemas/AutomaticLedger.schema';
 import { AutomaticBindingCommandSchema } from '../schemas/AutomaticOperations.schema';
 import {
+  prepareAutonomousPersonalExhaustedResolveV4,
+  prepareAutonomousPersonalRetiredBindingResolveV4,
+  type AutonomousPersonalExhaustedResolveV4Preparation,
+  type AutonomousPersonalExhaustedResolveV4Result,
+} from './AutonomousPersonalExhaustedResolveV4';
+import {
   AutomaticClaimMetadataSchema,
   AutomaticWriteOwnerSchema,
 } from '../schemas/AutomaticClaim.schema';
@@ -808,6 +814,12 @@ class RollbackCompositionalCaptureCompleteV3 extends Error {
 
 class RollbackAutomaticCaptureCompletion extends Error {
   constructor(readonly preparation: AutomaticHumanCaptureCompletionPreparationV2 | null) {
+    super('Engram automatic capture: rollback_without_mutation');
+  }
+}
+
+class RollbackExhaustedResolve extends Error {
+  constructor(readonly preparation: AutonomousPersonalExhaustedResolveV4Preparation) {
     super('Engram automatic capture: rollback_without_mutation');
   }
 }
@@ -3060,6 +3072,90 @@ export class Neo4jStorage implements IGraphStorage {
       : resultSchema.parse({ ...prepared.decision, eligibleFirstCommit: false });
   }
 
+  /**
+   * Explicit operator resolution of an exhausted V4 human operation (see AutonomousPersonalExhaustedResolveV4).
+   * Same pure preparation as the embedded backend, on the fresh graph read under the shared writer lock and the
+   * server realtime clock; a refusal rolls the transaction back with no mutation.
+   */
+  async resolveExhaustedAutonomousPersonalCaptureV4(
+    input: unknown,
+  ): Promise<AutonomousPersonalExhaustedResolveV4Result> {
+    const storeHash = neo4jAutomaticCaptureStoreHash(this.originalConfiguredUri, this.database);
+    if (!this.initialized || !storeHash)
+      return Object.freeze({ kind: 'refused', reason: 'unsupported_mode' });
+    const session = this.getSession();
+    let prepared: AutonomousPersonalExhaustedResolveV4Preparation;
+    try {
+      try {
+        prepared = await this.executeWrite(session, async (tx) => {
+          const graph = await this.graphInTransaction(tx, undefined, 'automatic_capture');
+          if (graph.group_id === undefined) delete graph.group_id;
+          const clock = await tx.run('RETURN datetime.realtime().epochMillis AS now');
+          const epochMillis = cypherIntegerNumber(clock.records[0]?.get('now'));
+          if (
+            !Number.isSafeInteger(epochMillis) ||
+            !Number.isFinite(new Date(epochMillis).getTime())
+          ) {
+            throw new Error('Engram automatic capture: backend_clock_invalid');
+          }
+          const candidate = prepareAutonomousPersonalExhaustedResolveV4(graph, input, {
+            storeHash,
+            backendNow: new Date(epochMillis).toISOString(),
+          });
+          if (candidate.kind !== 'prepared') throw new RollbackExhaustedResolve(candidate);
+          await this.writeExtractionDiff(tx, graph, candidate.graph);
+          return candidate;
+        });
+      } catch (error) {
+        if (error instanceof RollbackExhaustedResolve) prepared = error.preparation;
+        else throw error;
+      }
+    } finally {
+      await session.close();
+    }
+    return prepared.result;
+  }
+
+  /** plan087 R88 strict retired-binding variant; same transaction/lock/clock pattern as the method above. */
+  async resolveRetiredBindingAutonomousPersonalCaptureV4(
+    input: unknown,
+  ): Promise<AutonomousPersonalExhaustedResolveV4Result> {
+    const storeHash = neo4jAutomaticCaptureStoreHash(this.originalConfiguredUri, this.database);
+    if (!this.initialized || !storeHash)
+      return Object.freeze({ kind: 'refused', reason: 'unsupported_mode' });
+    const session = this.getSession();
+    let prepared: AutonomousPersonalExhaustedResolveV4Preparation;
+    try {
+      try {
+        prepared = await this.executeWrite(session, async (tx) => {
+          const graph = await this.graphInTransaction(tx, undefined, 'automatic_capture');
+          if (graph.group_id === undefined) delete graph.group_id;
+          const clock = await tx.run('RETURN datetime.realtime().epochMillis AS now');
+          const epochMillis = cypherIntegerNumber(clock.records[0]?.get('now'));
+          if (
+            !Number.isSafeInteger(epochMillis) ||
+            !Number.isFinite(new Date(epochMillis).getTime())
+          ) {
+            throw new Error('Engram automatic capture: backend_clock_invalid');
+          }
+          const candidate = prepareAutonomousPersonalRetiredBindingResolveV4(graph, input, {
+            storeHash,
+            backendNow: new Date(epochMillis).toISOString(),
+          });
+          if (candidate.kind !== 'prepared') throw new RollbackExhaustedResolve(candidate);
+          await this.writeExtractionDiff(tx, graph, candidate.graph);
+          return candidate;
+        });
+      } catch (error) {
+        if (error instanceof RollbackExhaustedResolve) prepared = error.preparation;
+        else throw error;
+      }
+    } finally {
+      await session.close();
+    }
+    return prepared.result;
+  }
+
   async resumeAutomaticCaptureV2(
     input: AutomaticCaptureAdminFenceRequestV2,
   ): Promise<AutomaticCaptureResumeInternalResultV2> {
@@ -4953,13 +5049,18 @@ export class Neo4jStorage implements IGraphStorage {
           attemptHash: scope.attemptHash,
           backendNow: actual.backendNow,
           previousEpisodeId: actual.previousEpisodeId,
+          ...(scope.resume === true ? { resume: true as const } : {}),
         },
         actual.graph,
         check,
       );
       check();
       if (prepared.kind === 'no_write') return prepared.resultProjection;
-      if (prepared.kind !== 'same_initial_scope_candidate') return stopped('conflict');
+      if (
+        prepared.kind !==
+        (scope.resume === true ? 'same_resume_scope_candidate' : 'same_initial_scope_candidate')
+      )
+        return stopped('conflict');
       const binding = autonomousPersonalProcessingV4(() =>
         findAutomaticBinding(
           actual.graph,
@@ -5089,6 +5190,7 @@ export class Neo4jStorage implements IGraphStorage {
             attemptHash: scope.attemptHash,
             backendNow,
             previousEpisodeId,
+            ...(scope.resume === true ? { resume: true as const } : {}),
           },
           graph,
           check,
@@ -5151,7 +5253,8 @@ export class Neo4jStorage implements IGraphStorage {
               check();
               if (
                 candidate.kind === 'no_write' ||
-                candidate.kind === 'same_initial_scope_candidate'
+                candidate.kind === 'same_initial_scope_candidate' ||
+                candidate.kind === 'same_resume_scope_candidate'
               )
                 throw new RollbackAutonomousPersonalCaptureBeginV4(candidate);
 
@@ -5223,6 +5326,11 @@ export class Neo4jStorage implements IGraphStorage {
                     kind: 'no_write',
                     resultProjection: { kind: 'capacity', eligibleFirstCommit: false },
                   });
+                if (candidate.kind === 'resume_candidate') {
+                  // Distinct verified resume: only the same operation row changes.
+                  stageFreshAutonomousPersonalCaptureV4(this, attempt, candidate);
+                  freshStaged = true;
+                }
                 writeAttempted = true;
                 await this.writeExtractionDiff(tx, graph, next, check);
               }
@@ -5327,7 +5435,11 @@ export class Neo4jStorage implements IGraphStorage {
         if (!source || !operation) return stopped('conflict');
         const observed = prepare(actual.graph, actual.backendNow, actual.previousEpisodeId);
         if (observed.kind === 'no_write') return resultSchema.parse(observed.resultProjection);
-        if (observed.kind !== 'same_initial_scope_candidate') return stopped('conflict');
+        if (
+          observed.kind !==
+          (scope.resume === true ? 'same_resume_scope_candidate' : 'same_initial_scope_candidate')
+        )
+          return stopped('conflict');
         const handle = issueInitialAutonomousPersonalCaptureHandleV4(this, attempt, observed);
         if (!handle) return stopped('conflict');
         return resultSchema.parse({
@@ -5337,7 +5449,7 @@ export class Neo4jStorage implements IGraphStorage {
           operationId: scope.operationId,
           descriptorHash: observed.fence.descriptorHash,
           sourcePersistence: 'persisted',
-          claimKind: 'initial',
+          claimKind: scope.resume === true ? 'resume' : 'initial',
           eligibleFirstCommit: false,
           handle,
         });

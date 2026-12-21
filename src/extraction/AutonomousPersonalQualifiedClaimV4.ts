@@ -1,3 +1,4 @@
+import { isVerifiedCommittedResumeV4 } from '../schemas/AutonomousPersonalResumeV4.schema';
 import { performance } from 'node:perf_hooks';
 import { types as utilTypes } from 'node:util';
 import { canonicalAutomaticCaptureV2 } from '../schemas/AutomaticCapture.schema';
@@ -887,9 +888,12 @@ function inspectOwnedEdge(
     return invalid(root, 'invalid_operation');
   const operation = operationParsed.data;
   if (operation.state !== 'committed') return uncommitted(root);
-  if (operation.generation !== 1) return invalid(root, 'unsupported_generation');
+  // Generation one, or the distinct verified resume variant; anything else stays unsupported.
+  const resumedOperation = operation.generation !== 1;
+  if (resumedOperation && !isVerifiedCommittedResumeV4(operation))
+    return invalid(root, 'unsupported_generation');
   if (
-    operation.lastResumeCause !== undefined ||
+    (!resumedOperation && operation.lastResumeCause !== undefined) ||
     operation.attempts[0]?.disposition !== 'claim_won' ||
     operation.attempts[0]?.at !== operation.createdAt ||
     operation.attempts.slice(1).some((attempt) => attempt.disposition === 'claim_won')

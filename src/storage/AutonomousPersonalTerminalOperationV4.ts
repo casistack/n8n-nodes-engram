@@ -1,3 +1,4 @@
+import { isVerifiedLeasedResumeV4 } from '../schemas/AutonomousPersonalResumeV4.schema';
 import { AUTOMATIC_LEDGER_LIMITS } from '../schemas/AutomaticLedgerPrimitives.schema';
 import {
   AutonomousPersonalTerminalOperationAuditV4OwnedDataSchema,
@@ -131,10 +132,13 @@ export function buildCommittedAutonomousPersonalOperationV4(
   if (leasedOperation.state !== 'leased') fail('invalid_input');
   const operation = leasedOperation;
 
+  // Initial generation-one leases, or the distinct verified resume variant (generation 2..4);
+  // any other generation/resume annotation remains unsupported.
+  const resume = operation.lease.claimKind === 'resume';
   if (
-    operation.generation !== 1 ||
-    operation.lease.claimKind !== 'initial' ||
-    operation.lastResumeCause !== undefined
+    resume
+      ? !isVerifiedLeasedResumeV4(operation)
+      : operation.generation !== 1 || operation.lastResumeCause !== undefined
   ) {
     fail('unsupported_generation');
   }
@@ -172,7 +176,7 @@ export function buildCommittedAutonomousPersonalOperationV4(
     claimWon.length !== 1 ||
     operation.attempts[0]?.disposition !== 'claim_won' ||
     operation.attempts[0]?.at !== operation.createdAt ||
-    operation.lease.renewedAt !== operation.createdAt
+    (!resume && operation.lease.renewedAt !== operation.createdAt)
   ) {
     fail('invalid_audit');
   }

@@ -62,6 +62,7 @@ export class EngramChatMessageHistory extends BaseChatMessageHistory {
   private deliveryOnly = false;
   private excludedSourceId?: string;
   private readGuard?: () => Promise<void>;
+  private historyWithhold?: (episodes: readonly EpisodicNode[]) => ReadonlySet<string>;
   private compositionalReadProvider?: () => Promise<CompositionalRuntimeReaderV3>;
   private snapshotReadProvider?: () => Promise<{
     messages: BaseMessage[];
@@ -113,6 +114,14 @@ export class EngramChatMessageHistory extends BaseChatMessageHistory {
     this.compositionalReadProvider = provider;
   }
 
+  /**
+   * Internal: binding-qualified withholding for personal reads (plan087 R90). Applied to the fetched episodes before
+   * any exclusion/selection; it can only remove rows. Unset (default) leaves the read unchanged.
+   */
+  setHistoryWithhold(withhold: (episodes: readonly EpisodicNode[]) => ReadonlySet<string>): void {
+    this.historyWithhold = withhold;
+  }
+
   /** Internal fixed native read delegate; when present it owns the whole conversation read. */
   setSnapshotReadProvider(
     provider: () => Promise<{ messages: BaseMessage[]; history: HistoryReadDiagnostics }>,
@@ -154,8 +163,12 @@ export class EngramChatMessageHistory extends BaseChatMessageHistory {
       recent = await this.storage.getRecentEpisodes(this.groupId, limit);
     }
     // Detach immediately: mutations during later processing cannot change this read's evidence.
-    const episodes = JSON.parse(JSON.stringify(recent)) as EpisodicNode[];
+    let episodes = JSON.parse(JSON.stringify(recent)) as EpisodicNode[];
     checkSnapshot();
+    if (this.historyWithhold) {
+      const withheld = this.historyWithhold(episodes);
+      if (withheld.size) episodes = episodes.filter((episode) => !withheld.has(episode.uuid));
+    }
     if (this.excludedSourceId) {
       const index = episodes.findIndex((episode) => episode.uuid === this.excludedSourceId);
       if (index >= 0) episodes.splice(index, 1);

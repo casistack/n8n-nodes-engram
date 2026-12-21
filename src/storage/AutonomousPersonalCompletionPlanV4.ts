@@ -1,3 +1,4 @@
+import { isVerifiedLeasedResumeV4 } from '../schemas/AutonomousPersonalResumeV4.schema';
 import { types as utilTypes } from 'node:util';
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
@@ -1650,7 +1651,7 @@ function responseReceipt(
 
 type VerifiedInitialCandidate = Extract<
   ReturnType<typeof prepareAutonomousPersonalCaptureSnapshotV4>,
-  { kind: 'same_initial_scope_candidate' }
+  { kind: 'same_initial_scope_candidate' | 'same_resume_scope_candidate' }
 > & {
   operation: Extract<AutonomousPersonalOperationV4, { state: 'leased' }>;
 };
@@ -1663,10 +1664,16 @@ function verifyInputSource(
 ): VerifiedInitialCandidate {
   const { scope, stagedFresh } = input;
   const stagedOperation = stagedFresh.operation;
+  const resume = stagedFresh.kind === 'resume_candidate';
   if (
     stagedOperation.state !== 'leased' ||
-    stagedOperation.generation !== 1 ||
-    stagedOperation.lease.claimKind !== 'initial' ||
+    (resume
+      ? scope.resume !== true ||
+        stagedOperation.lease.claimKind !== 'resume' ||
+        !isVerifiedLeasedResumeV4(stagedOperation)
+      : scope.resume === true ||
+        stagedOperation.generation !== 1 ||
+        stagedOperation.lease.claimKind !== 'initial') ||
     scope.sourceId !== stagedFresh.episode.uuid ||
     scope.operationId !== stagedOperation.operationId ||
     scope.leaseToken !== stagedOperation.lease.token ||
@@ -1692,13 +1699,15 @@ function verifyInputSource(
     attemptHash: scope.attemptHash,
     backendNow: input.backendNow,
     previousEpisodeId: stagedFresh.episode.previous_episode_uuid,
+    ...(scope.resume === true ? { resume: true as const } : {}),
   });
   if (!request.success) stop('invalid_input');
   check();
   const prepared = prepareAutonomousPersonalCaptureSnapshotV4(request.data, snapshot, check);
   check();
   if (prepared.kind === 'no_write') stop(beginProjectionReason(prepared.resultProjection));
-  if (prepared.kind !== 'same_initial_scope_candidate') stop('conflict');
+  if (prepared.kind !== (resume ? 'same_resume_scope_candidate' : 'same_initial_scope_candidate'))
+    stop('conflict');
 
   const actualOperation = prepared.operation;
   if (
@@ -2089,7 +2098,9 @@ export function planAutonomousPersonalCaptureCompletionV4(
         source.uuid,
         input.scope.context.namespace,
         input.scope.context.binding.subjectId,
-        prepared.operation.lease.renewedAt,
+        // Created-record time is the operation creation time (identical to the initial lease
+        // renewal time); a verified resume keeps it so recall joins stay exact.
+        prepared.operation.createdAt,
         profileState,
       );
       createEntities.push(pair.entity);

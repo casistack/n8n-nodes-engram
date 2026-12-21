@@ -22,6 +22,10 @@ import {
   reconstructAutonomousPersonalStoredSourceIdentityV4,
 } from './AutonomousPersonalSourceV4.schema';
 import { EpisodicNodeSchema, type EpisodicNode } from './EpisodicNode.schema';
+import {
+  currentResumeAttemptV4,
+  isVerifiedLeasedResumeV4,
+} from './AutonomousPersonalResumeV4.schema';
 
 const UUID = z.string().uuid();
 const HASH_64 = /^[a-f0-9]{64}$/u;
@@ -45,6 +49,8 @@ export const AutonomousPersonalCaptureSnapshotPreparationV4InputOwnedDataSchema 
     attemptHash: HASH,
     backendNow: canonicalUtcMilliseconds,
     previousEpisodeId: UUID.nullable(),
+    /** Worker-only verified resume of the stored operation named by sourceId/operationId. */
+    resume: z.literal(true).optional(),
   })
   .strict();
 
@@ -81,9 +87,19 @@ function validateCandidateRows(
   },
   context: z.RefinementCtx,
   allowAuditSuffix: boolean,
+  variant: 'initial' | 'resume' = 'initial',
 ): void {
   const { episode, operation, fence } = value;
-  if (
+  if (variant === 'resume') {
+    if (
+      operation.state !== 'leased' ||
+      !isVerifiedLeasedResumeV4(operation) ||
+      fence.claimKind !== 'resume'
+    ) {
+      invalidCandidate(context, 'Resume candidates require a verified resume lease');
+      return;
+    }
+  } else if (
     operation.state !== 'leased' ||
     operation.generation !== 1 ||
     operation.retryCount !== 0 ||
@@ -93,6 +109,7 @@ function validateCandidateRows(
     invalidCandidate(context, 'Initial candidates require a generation-one initial lease');
     return;
   }
+  if (operation.state !== 'leased') return;
 
   const identity = operation.identity;
   if (
@@ -167,9 +184,27 @@ function validateCandidateRows(
     !initialAttempt ||
     initialAttempt.disposition !== 'claim_won' ||
     initialAttempt.at !== operation.createdAt ||
-    operation.lease.acquiredAt !== operation.createdAt ||
-    operation.lease.renewedAt !== operation.createdAt ||
     episode.created_at !== operation.createdAt
+  ) {
+    invalidCandidate(context, 'Candidate does not preserve its original claim attempt');
+    return;
+  }
+  if (variant === 'resume') {
+    const resumed = currentResumeAttemptV4(operation);
+    if (
+      !allowAuditSuffix &&
+      (resumed === undefined ||
+        operation.attempts[operation.attempts.length - 1] !== resumed ||
+        operation.auditTruncated === true ||
+        operation.lastObservedAt !== operation.lease.acquiredAt)
+    ) {
+      invalidCandidate(context, 'Resume candidate must end with its own resume attempt');
+    }
+    return;
+  }
+  if (
+    operation.lease.acquiredAt !== operation.createdAt ||
+    operation.lease.renewedAt !== operation.createdAt
   ) {
     invalidCandidate(context, 'Initial candidate does not preserve its original claim attempt');
     return;
@@ -209,6 +244,24 @@ const sameInitialScopeCandidateSchema = z
   })
   .strict();
 
+const resumeCandidateSchema = z
+  .object({
+    kind: z.literal('resume_candidate'),
+    episode: episodeDataSchema,
+    operation: operationDataSchema,
+    fence: fenceDataSchema,
+  })
+  .strict();
+
+const sameResumeScopeCandidateSchema = z
+  .object({
+    kind: z.literal('same_resume_scope_candidate'),
+    episode: episodeDataSchema,
+    operation: operationDataSchema,
+    fence: fenceDataSchema,
+  })
+  .strict();
+
 const auditCandidateSchema = z
   .object({
     kind: z.literal('audit_candidate'),
@@ -228,12 +281,17 @@ const snapshotPreparationSchema = z
   .discriminatedUnion('kind', [
     initialCandidateSchema,
     sameInitialScopeCandidateSchema,
+    resumeCandidateSchema,
+    sameResumeScopeCandidateSchema,
     auditCandidateSchema,
     noWriteSchema,
   ])
   .superRefine((value, context) => {
     if (value.kind === 'initial_candidate') validateCandidateRows(value, context, false);
     if (value.kind === 'same_initial_scope_candidate') validateCandidateRows(value, context, true);
+    if (value.kind === 'resume_candidate') validateCandidateRows(value, context, false, 'resume');
+    if (value.kind === 'same_resume_scope_candidate')
+      validateCandidateRows(value, context, true, 'resume');
     if (value.kind === 'audit_candidate') {
       const invalid = () =>
         context.addIssue({

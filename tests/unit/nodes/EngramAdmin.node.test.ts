@@ -1086,4 +1086,49 @@ describe('EngramAdmin', () => {
       'Export exceeds configured safety limit',
     );
   });
+
+  it('refuses graph-only export from the node while a deferred journal exists; internal reads still work', async () => {
+    const admin = new EngramAdmin();
+    const storage = createStorage({ backend: 'embedded', persistPath });
+    await storage.initialize();
+    await storage.addEntity({ name: 'Alice', group_id: 'export-group', entity_type: 'person' });
+    const journal = persistPath + '.deferred-lab.sqlite';
+    fs.writeFileSync(journal, '');
+    try {
+      const exportContext = createExecuteContext({
+        tempDir,
+        operation: 'export',
+        parameters: { resource: 'portability', groupIdFilter: 'export-group' },
+      });
+      // The node entry refuses graph-only operations on an activated store before reaching storage.
+      await expect(admin.execute.call(exportContext)).rejects.toThrow(
+        /store has deferred memory data/,
+      );
+      const statsContext = createExecuteContext({
+        tempDir,
+        operation: 'stats',
+        parameters: { resource: 'monitoring' },
+      });
+      await expect(admin.execute.call(statsContext)).rejects.toThrow(
+        /store has deferred memory data/,
+      );
+      // The storage-level boundary refuses too, for callers that bypass the node.
+      await expect(storage.assertCompleteGraphExport!('graph export')).rejects.toThrow(
+        /refused graph export: deferred memory data exists/,
+      );
+      // Internal snapshot reads keep working.
+      await expect(storage.exportGraph('export-group')).resolves.toMatchObject({
+        entities: [expect.objectContaining({ name: 'Alice' })],
+      });
+    } finally {
+      fs.rmSync(journal, { force: true });
+    }
+    // Default path (no journal) is unchanged.
+    const again = createExecuteContext({
+      tempDir,
+      operation: 'export',
+      parameters: { resource: 'portability', groupIdFilter: 'export-group' },
+    });
+    await expect(admin.execute.call(again)).resolves.toBeDefined();
+  });
 });
