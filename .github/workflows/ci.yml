@@ -38,14 +38,17 @@ jobs:
       - run: npm ci
       - run: npm run type-check
 
+  # PersistLockV2 requires user namespaces. The Ubuntu 26.04 runner denies uid_map.
   test:
     name: Test (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
       matrix:
         node-version: [20, 22]
     steps:
+      - name: Require unprivileged PID namespaces for storage lock tests
+        run: unshare --user --map-root-user --pid --fork --kill-child --mount-proc true
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -56,7 +59,7 @@ jobs:
 
   backend:
     name: Neo4j Contracts
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     services:
       neo4j:
@@ -76,6 +79,8 @@ jobs:
       NEO4J_TEST_PASSWORD: synthetic-ci-only-password
       NEO4J_TEST_DATABASE: neo4j
     steps:
+      - name: Require unprivileged PID namespaces for storage lock tests
+        run: unshare --user --map-root-user --pid --fork --kill-child --mount-proc true
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
