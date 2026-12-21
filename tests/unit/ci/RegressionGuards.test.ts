@@ -118,7 +118,13 @@ describe('mandatory regression evidence guards', () => {
         timeout: 20_000,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      expect(JSON.parse(output)).toMatchObject({
+      // npm may report a single package directly or keyed by package name.
+      const result = JSON.parse(output);
+      const name = 'engram-publish-path-fixture';
+      if (Object.prototype.hasOwnProperty.call(result, name)) {
+        expect(Object.keys(result)).toEqual([name]);
+      }
+      expect(result[name] ?? result).toMatchObject({
         name: 'engram-publish-path-fixture',
         version: '1.0.0',
         filename: file,

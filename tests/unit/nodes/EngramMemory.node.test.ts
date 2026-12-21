@@ -31,7 +31,7 @@ function createSupplyContext(options: {
       return Object.prototype.hasOwnProperty.call(parameters, name) ? parameters[name] : fallback;
     },
     getNode() {
-      return { name: 'Engram Memory', typeVersion: options.typeVersion };
+      return { name: 'Engram Memory', typeVersion: options.typeVersion, parameters };
     },
     getCredentials: jest.fn(async () => {
       return { apiKey: 'test-key', baseUrl: 'https://example.test' };
