@@ -150,6 +150,10 @@ def stage(src, dest):
             s.backup(d)
             if d.execute('PRAGMA journal_mode=WAL').fetchone() != ('wal',):
                 raise ValueError('journal mode unavailable')
+            # SQLite 3.37 opens the WAL lazily after a mode switch. Read the staged
+            # header before checkpointing and require the original journal format.
+            if d.execute('PRAGMA user_version').fetchone() != (before['format'],):
+                raise ValueError('staged journal format changed')
             if d.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() != (0, 0, 0):
                 raise ValueError('journal checkpoint incomplete')
         finally:

@@ -146,6 +146,8 @@ jobs:
         run: npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/engram-n8n" n8n@${{ matrix.n8n-version }}
       - name: Exercise packaged native Memory
         env:
+          # Reuse cached registry metadata across the twelve fresh package installs.
+          npm_config_prefer_offline: true
           ENGRAM_EXPECTED_N8N_VERSION: ${{ matrix.n8n-version }}
           ENGRAM_N8N_RUNTIME: ${{ runner.temp }}/engram-n8n
         run: node tests/native/run-contracts.cjs package-artifact
