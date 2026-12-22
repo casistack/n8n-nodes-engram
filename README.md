@@ -25,7 +25,7 @@
 
 <p align="center">
   <a href="#installation">Installation</a> &middot;
-  <a href="#upgrading-to-v090">Upgrade</a> &middot;
+  <a href="#upgrading-to-v091">Upgrade</a> &middot;
   <a href="#node-reference">Nodes</a> &middot;
   <a href="#storage-backends">Storage</a> &middot;
   <a href="#knowledge-extraction">Extraction</a> &middot;
@@ -101,12 +101,12 @@ npm install n8n-nodes-engram
 
 ---
 
-## Upgrading to v0.9.0
+## Upgrading to v0.9.1
 
 Engram adds optional deferred personal capture, conversation-only memory and explicit history authorisation for embedded stores. Installation does not enable these options or change saved workflow definitions. No node-version upgrade, reset or re-extraction is required to keep current behaviour.
 
 1. Stop writers and workers. Take a fresh consistent backup of the n8n database, workflows, credentials, encryption key and storage. For embedded stores preserve complete files, canonical paths, workflow IDs, bindings, aliases and any journal. For Neo4j use a database-native backup and retain the original database and logical identity. Verify a separate restore before changing anything.
-2. Install the released `n8n-nodes-engram@0.9.0` package in the n8n community nodes directory, restart all execution processes consistently and refresh the editor. Check package integrity and registration. Keep existing settings, schedules and deferred options unchanged during validation. Neo4j stays on its existing path.
+2. Install the released `n8n-nodes-engram@0.9.1` package in the n8n community nodes directory, restart all execution processes consistently and refresh the editor. Check package integrity and registration. Keep existing settings, schedules and deferred options unchanged during validation. Neo4j stays on its existing path.
 3. Check the original graph, historical recall, duplicate prevention, normal and tool-assisted replies, saved finals and tool audits. Diagnostics remain optional and disabled by default. Avoid logging private content.
 4. Treat deferred activation as a separate cutover. Follow the [activation and recovery guide](docs/deferred-upgrade.md) before writing. Never mix legacy readers with an activated store. After new writes, preserve the newest data and recover forward. Never restore an older backup over new conversations.
 

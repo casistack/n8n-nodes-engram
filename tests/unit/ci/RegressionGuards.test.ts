@@ -167,3 +167,21 @@ describe('mandatory regression evidence guards', () => {
     }
   });
 });
+
+test('backend partition requires every discovered suite exactly once in its own group', () => {
+  const { combine } = require('../../ci/verify-backend-parts.cjs');
+  const names = ['one.neo4j.test.ts', 'two.test.ts', 'three.test.ts'];
+  const part = (...files: string[]) => ({
+    success: true,
+    numFailedTests: 0,
+    numFailedTestSuites: 0,
+    testResults: files.map((name) => ({ name, assertionResults: [{ status: 'passed' }] })),
+  });
+  const first = part(names[0]);
+  const rest = part(...names.slice(1));
+  expect(combine(names, [first, rest]).testResults).toHaveLength(3);
+  expect(() => combine(names, [rest, first])).toThrow();
+  expect(() => combine(names, [first, part(names[1])])).toThrow();
+  expect(() => combine(names, [first, part(names[1], names[1])])).toThrow();
+  expect(() => combine(names, [first, { ...rest, success: false }])).toThrow();
+});

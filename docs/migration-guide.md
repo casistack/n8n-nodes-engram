@@ -1,6 +1,6 @@
 # Migration Guide
 
-For the latest release, follow the [current upgrade instructions](../README.md#upgrading-to-v090). This guide preserves earlier upgrade, activation and recovery instructions. Use the sections relevant to your starting version and the features you enable; you do not need to install every intermediate release. Historical installation versions below describe those releases, not a recommendation to downgrade.
+For the latest release, follow the [current upgrade instructions](../README.md#upgrading-to-v091). This guide preserves earlier upgrade, activation and recovery instructions. Use the sections relevant to your starting version and the features you enable; you do not need to install every intermediate release. Historical installation versions below describe those releases, not a recommendation to downgrade.
 
 Keep all applicable storage compatibility and rollback restrictions when upgrading to a newer release. Never restore an old snapshot over newer conversations.
 

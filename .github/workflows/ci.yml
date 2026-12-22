@@ -57,8 +57,12 @@ jobs:
       - run: npm ci
       - run: npm test -- --runInBand
 
-  backend:
-    name: Neo4j Contracts
+  backend-parts:
+    name: Backend (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [dedicated, remaining]
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     services:
@@ -87,9 +91,38 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm test -- --runInBand --json --outputFile=backend-results.json
-      - name: Require executed backend tests
-        run: node tests/ci/assert-backend-results.cjs backend-results.json
+      - name: Run dedicated Neo4j suites
+        if: matrix.part == 'dedicated'
+        run: npm test -- --runInBand --json --outputFile=dedicated.json '\.neo4j\.test\.ts$'
+      - name: Run all remaining suites including mixed backend contracts
+        if: matrix.part == 'remaining'
+        run: npm test -- --runInBand --json --outputFile=remaining.json --testPathIgnorePatterns='\.neo4j\.test\.ts$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.part }}
+          path: ${{ matrix.part }}.json
+          if-no-files-found: error
+
+  backend:
+    name: Neo4j Contracts
+    needs: backend-parts
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node_modules/.bin/jest --listTests --json --runInBand > inventory.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: results-dedicated
+      - uses: actions/download-artifact@v4
+        with:
+          name: results-remaining
+      - name: Require exact suite coverage and all backend checks
+        run: node tests/ci/verify-backend-parts.cjs
 
   build:
     name: Build
