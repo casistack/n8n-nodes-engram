@@ -30,7 +30,12 @@ import {
 } from './AutonomousPersonalNativeMemoryAdapterV4';
 import { EngramChatMessageHistory, type HumanEpisodeKind } from './EngramChatMessageHistory';
 import {
+  retiredBindingHistoryEpisodeIds,
+  type BindingHistoryAuthority,
+} from '../storage/AutomaticBindingHistoryBoundary';
+import {
   closeAutonomousPersonalMemoryParentReaderV4,
+  getAutonomousPersonalMemoryParentNamespaceGraphV4,
   getAutonomousPersonalMemoryParentReadStopV4,
   getAutonomousPersonalMemoryParentReceiptSummaryV4,
   openAutonomousPersonalMemoryParentReaderV4,
@@ -536,6 +541,46 @@ export async function openAutonomousPersonalMemoryReadV4(
 }
 
 /** Fixed conversation-only read over the exact staged projection owned by one live frame. */
+function currentBindingHistoryAuthority(
+  state: ReadFrameStateV4,
+): { current: BindingHistoryAuthority; operations: readonly unknown[] } | null {
+  const { owner, parentReader, config } = state;
+  if (!owner || !parentReader || !config) return null;
+  const graph = getAutonomousPersonalMemoryParentNamespaceGraphV4(owner, parentReader);
+  const operations = graph?.automatic_operations_v1?.operations ?? [];
+  const parent = operations.find(
+    (operation) =>
+      operation.version === 4 &&
+      operation.state === 'committed' &&
+      operation.identity.sourceId === config.sourceId,
+  );
+  if (!parent || parent.version !== 4) return null;
+  const identity = parent.identity;
+  const binding = identity.binding as BindingHistoryAuthority['binding'] | null | undefined;
+  if (
+    identity.storeHash !== config.storeHash ||
+    identity.namespace !== config.namespace ||
+    identity.issuer !== config.issuer ||
+    identity.actorReference !== config.actorReference ||
+    !binding ||
+    typeof binding.bindingId !== 'string' ||
+    typeof binding.revision !== 'number' ||
+    typeof binding.subjectId !== 'string' ||
+    typeof binding.fingerprint !== 'string'
+  )
+    return null;
+  return {
+    current: {
+      storeHash: config.storeHash,
+      namespace: config.namespace,
+      issuer: config.issuer,
+      actorReference: config.actorReference,
+      binding,
+    },
+    operations,
+  };
+}
+
 export async function readAutonomousPersonalConversationV4(
   frame: AutonomousPersonalMemoryReadFrameV4,
   options: AutonomousPersonalConversationReadOptionsV4,
@@ -555,6 +600,17 @@ export async function readAutonomousPersonalConversationV4(
     policy: options.policy,
   });
   history.excludeCurrentSource(config.sourceId);
+  // plan087 R90: after a same-actor binding reassignment, the previous subject's own turns are withheld. The current
+  // binding is the one proven by this read's checked parent operation (never caller input).
+  const authority = currentBindingHistoryAuthority(state);
+  if (!authority) {
+    checkFrameState(state);
+    closeFrameState(state);
+    throw new AutonomousPersonalMemoryReadV4Error('invalid_snapshot');
+  }
+  history.setHistoryWithhold((episodes) =>
+    retiredBindingHistoryEpisodeIds(episodes, authority.operations, authority.current),
+  );
 
   checkFrameState(state);
   let result: { messages: BaseMessage[]; history: HistoryReadDiagnostics };

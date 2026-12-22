@@ -1,4 +1,8 @@
 import {
+  currentResumeAttemptV4,
+  isVerifiedLeasedResumeV4,
+} from '../schemas/AutonomousPersonalResumeV4.schema';
+import {
   canonicalAutomaticCaptureV2,
   hashAutomaticCaptureV2,
 } from '../schemas/AutomaticCapture.schema';
@@ -88,6 +92,11 @@ export function inputAndPlanJoinV4(
   const context = scope.context;
   const request = scope.request;
   const firstAttempt = leased.attempts[0];
+  // Distinct verified resume variant: same operation/source, attempt = the current resume attempt.
+  const resume = staged.kind === 'resume_candidate';
+  const leaseAttemptHash = resume
+    ? currentResumeAttemptV4(leased)?.attemptHash
+    : firstAttempt?.attemptHash;
   if (
     request.namespace !== context.namespace ||
     request.issuer !== context.issuer ||
@@ -109,7 +118,8 @@ export function inputAndPlanJoinV4(
     scope.leaseToken !== leased.lease.token ||
     scope.leaseToken !== fence.token ||
     scope.stableBeginHash !== leased.beginCallHash ||
-    scope.attemptHash !== firstAttempt?.attemptHash ||
+    leaseAttemptHash === undefined ||
+    scope.attemptHash !== leaseAttemptHash ||
     scope.request.purpose !== 'human_turn_memory' ||
     staged.episode.group_id !== context.namespace ||
     !same(scope.descriptor, compiledDescriptor) ||
@@ -143,13 +153,14 @@ export function inputAndPlanJoinV4(
     fence.beginCallHash !== leased.beginCallHash ||
     fence.state !== 'leased' ||
     fence.generation !== leased.generation ||
-    fence.claimKind !== 'initial' ||
+    fence.claimKind !== (resume ? 'resume' : 'initial') ||
     fence.retryCount !== leased.retryCount ||
     fence.planTimestamp !== leased.lease.renewedAt ||
     hashAutonomousPersonalDescriptorV4(scope.descriptor) !== identity.descriptorHash ||
-    leased.generation !== 1 ||
+    (resume
+      ? scope.resume !== true || !isVerifiedLeasedResumeV4(leased)
+      : scope.resume === true || leased.generation !== 1 || leased.lease.claimKind !== 'initial') ||
     leased.retryCount !== 0 ||
-    leased.lease.claimKind !== 'initial' ||
     firstAttempt?.disposition !== 'claim_won' ||
     firstAttempt.at !== leased.createdAt ||
     leased.lastRetryCallHash !== undefined

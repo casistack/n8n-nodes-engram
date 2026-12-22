@@ -114,6 +114,7 @@ describe('native Memory workflow lifecycle bridge V4', () => {
   it.each([
     ['n8n 2.12.3 with core 2.12.0', '2.12.3', '2.12.0'],
     ['n8n 2.44.6 with core 2.44.4', '2.44.6', '2.44.4'],
+    ['n8n 3.6.4 with core 3.6.4', '3.6.4', '3.6.4'],
   ])('authenticates the exact qualified host pair: %s', (_label, n8nVersion, coreVersion) => {
     const hooks = activate(makeHostRuntime(n8nVersion, coreVersion));
     const record = {};
@@ -181,6 +182,8 @@ describe('native Memory workflow lifecycle bridge V4', () => {
   it.each([
     ['unsupported host version', makeHostRuntime('2.99.0', '2.99.0')],
     ['wrong core pair', makeHostRuntime('2.12.3', '2.12.1')],
+    ['mismatched 3.6 core', makeHostRuntime('3.6.4', '3.6.3')],
+    ['unqualified 3.6 host', makeHostRuntime('3.6.5', '3.6.4')],
   ])('uses the legacy fallback for an unavailable resolver: %s', (_label, runtime) => {
     const hooks = activate(runtime);
     const finalize = jest.fn(async () => undefined);

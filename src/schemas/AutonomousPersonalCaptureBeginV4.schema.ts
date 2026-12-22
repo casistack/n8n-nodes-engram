@@ -62,6 +62,8 @@ export const AutonomousPersonalCaptureAttemptScopeV4OwnedDataSchema = z
     invocationNonce: uuid,
     startedAtMonotonicMs: monotonicTime,
     deadlineAtMonotonicMs: monotonicTime,
+    /** Present only for a verified worker resume of an existing operation (ids are the stored ones). */
+    resume: z.literal(true).optional(),
   })
   .strict()
   .refine((scope) => scope.deadlineAtMonotonicMs > scope.startedAtMonotonicMs);
@@ -83,6 +85,7 @@ export const AutonomousPersonalCaptureBoundScopeV4OwnedDataSchema = z
     attemptHash: hash64,
     startedAtMonotonicMs: monotonicTime,
     deadlineAtMonotonicMs: monotonicTime,
+    resume: z.literal(true).optional(),
   })
   .strict()
   .refine((scope) => scope.deadlineAtMonotonicMs > scope.startedAtMonotonicMs);
@@ -90,10 +93,14 @@ export type AutonomousPersonalCaptureBoundScopeV4 = z.infer<
   typeof AutonomousPersonalCaptureBoundScopeV4OwnedDataSchema
 >;
 
-/** Candidate DATA retained only after the fixed writer proves it is a fresh admission. */
+/**
+ * Candidate DATA retained only after the fixed writer proves it is a fresh admission, or (distinct
+ * variant) a verified resume of the same stored operation and source.
+ */
 export const AutonomousPersonalCaptureStagedFreshV4OwnedDataSchema = z
   .object({
-    kind: z.literal('initial_candidate'),
+    // Same strict fields for both variants (a single object keeps the emitted declaration bounded).
+    kind: z.enum(['initial_candidate', 'resume_candidate']),
     episode: EpisodicNodeSchema.strict(),
     operation: AutonomousPersonalOperationV4OwnedDataSchema,
     fence: AutonomousPersonalCaptureFenceV4OwnedDataSchema,
@@ -105,7 +112,7 @@ export type AutonomousPersonalCaptureStagedFreshV4 = z.infer<
 
 export type AutonomousPersonalCaptureSameInitialScopeV4 = Extract<
   AutonomousPersonalCaptureSnapshotPreparationV4,
-  { kind: 'same_initial_scope_candidate' }
+  { kind: 'same_initial_scope_candidate' | 'same_resume_scope_candidate' }
 >;
 
 export type AutonomousPersonalCaptureBeginV4FalseResult = Exclude<

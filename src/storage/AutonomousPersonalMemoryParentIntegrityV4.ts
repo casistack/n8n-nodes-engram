@@ -1,3 +1,7 @@
+import {
+  currentResumeAttemptV4,
+  isVerifiedCommittedResumeV4,
+} from '../schemas/AutonomousPersonalResumeV4.schema';
 import { canonicalAutomaticCaptureV2 } from '../schemas/AutomaticCapture.schema';
 import { extractionMetadataFromAttributes } from '../schemas/ExtractionMetadata.schema';
 import type { AutonomousPersonalNativeMemoryConfigV4 } from '../schemas/AutonomousPersonalNativeMemoryConfigV4.schema';
@@ -109,12 +113,16 @@ export function assertAutonomousPersonalMemoryCurrentParentGraphV4(
     const parsedOperation = AutonomousPersonalOperationV4OwnedDataSchema.safeParse(storedOperation);
     if (!parsedOperation.success) return reject('invalid_snapshot');
     const operation = parsedOperation.data;
+    // Initial generation-one parent, or the distinct verified resume variant whose current
+    // resume attempt (not the original source execution) is the completing origin.
+    const resumedParent = operation.generation !== 1;
     if (
       operation.state !== 'committed' ||
-      operation.generation !== 1 ||
-      operation.retryCount !== 0 ||
-      operation.lastRetryCallHash !== undefined ||
-      operation.lastResumeCause !== undefined
+      (resumedParent
+        ? !isVerifiedCommittedResumeV4(operation)
+        : operation.retryCount !== 0 ||
+          operation.lastRetryCallHash !== undefined ||
+          operation.lastResumeCause !== undefined)
     ) {
       return reject('parent_mismatch');
     }
@@ -127,11 +135,13 @@ export function assertAutonomousPersonalMemoryCurrentParentGraphV4(
     if (
       !firstAttempt ||
       firstAttempt.disposition !== 'claim_won' ||
-      firstAttempt.attemptHash !== origin.attemptHash ||
       firstAttempt.at !== operation.createdAt ||
       operation.createdAt !== source.created_at ||
       claimsWon !== 1 ||
-      source.source_execution_id !== origin.execution
+      (resumedParent
+        ? currentResumeAttemptV4(operation)?.attemptHash !== origin.attemptHash
+        : firstAttempt.attemptHash !== origin.attemptHash ||
+          source.source_execution_id !== origin.execution)
     ) {
       return reject('parent_mismatch');
     }

@@ -104,7 +104,7 @@ describe('Admin durable queue operations', () => {
       getNodeParameter: (name: string, _index: number, fallback: unknown) =>
         name in values ? values[name] : fallback,
       getWorkflow: () => ({ id: 'separate-worker' }),
-      getNode: () => ({ name: 'Queue Admin', typeVersion: 2 }),
+      getNode: () => ({ name: 'Queue Admin', typeVersion: 2, parameters: values }),
       getCredentials: async () => ({
         apiKey: 'synthetic',
         baseUrl: 'https://provider.test',

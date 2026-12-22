@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isVerifiedLeasedResumeV4 } from './AutonomousPersonalResumeV4.schema';
 import { EpisodicNodeSchema, type EpisodicNode } from './EpisodicNode.schema';
 import {
   AutonomousPersonalDescriptorV4OwnedDataSchema,
@@ -62,6 +63,8 @@ const readyBody = z
         identityHash: hash,
         attemptHash: hash,
         leaseRenewedAt: utc,
+        /** Present only for the distinct verified resume variant. */
+        claimKind: z.literal('resume').optional(),
       })
       .strict(),
   })
@@ -81,7 +84,9 @@ export const AutonomousPersonalCaptureProviderPreflightReadyV4OwnedDataSchema =
         value.refs.sourceHash !== rebuilt.tuple.identity.sourceHash ||
         value.refs.descriptorHash !== rebuilt.tuple.owner.descriptorHash ||
         value.refs.identityHash !== hashAutomaticCaptureV2(rebuilt.tuple.identity) ||
-        value.refs.leaseRenewedAt !== value.source.created_at
+        (value.refs.claimKind === 'resume'
+          ? !(Date.parse(value.refs.leaseRenewedAt) > Date.parse(value.source.created_at))
+          : value.refs.leaseRenewedAt !== value.source.created_at)
       )
         throw new Error('projection_mismatch');
     } catch {
@@ -131,12 +136,15 @@ export const AutonomousPersonalCaptureProviderObservationV4OwnedDataSchema = z
         canonicalAutomaticCaptureV2(value.binding) !==
           canonicalAutomaticCaptureV2(rebuilt.tuple.owner.binding) ||
         op.createdAt !== value.source.created_at ||
-        op.lease.acquiredAt !== op.createdAt ||
-        op.lease.renewedAt !== value.source.created_at ||
+        (op.lease.claimKind === 'resume'
+          ? // Distinct verified resume variant: same stored source, new generation and lease.
+            !isVerifiedLeasedResumeV4(op) || fence.claimKind !== 'resume'
+          : op.lease.acquiredAt !== op.createdAt ||
+            op.lease.renewedAt !== value.source.created_at ||
+            op.generation !== 1 ||
+            fence.claimKind !== 'initial') ||
         Date.parse(value.backendNow) < Date.parse(op.lastObservedAt) ||
         Date.parse(value.backendNow) >= Date.parse(op.lease.expiresAt) ||
-        op.lease.claimKind !== 'initial' ||
-        op.generation !== 1 ||
         op.retryCount !== 0 ||
         op.attempts[0]?.disposition !== 'claim_won' ||
         op.attempts[0]?.at !== op.createdAt ||
@@ -148,6 +156,7 @@ export const AutonomousPersonalCaptureProviderObservationV4OwnedDataSchema = z
         fence.envelopeHash !== hashAutomaticCaptureV2(rebuilt.tuple.envelope) ||
         fence.beginCallHash !== op.beginCallHash ||
         fence.token !== op.lease.token ||
+        fence.generation !== op.generation ||
         fence.planTimestamp !== op.lease.renewedAt
       )
         throw new Error('observation_mismatch');

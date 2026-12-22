@@ -38,14 +38,17 @@ jobs:
       - run: npm ci
       - run: npm run type-check
 
+  # PersistLockV2 requires user namespaces. The Ubuntu 26.04 runner denies uid_map.
   test:
     name: Test (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
       matrix:
         node-version: [20, 22]
     steps:
+      - name: Require unprivileged PID namespaces for storage lock tests
+        run: unshare --user --map-root-user --pid --fork --kill-child --mount-proc true
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -56,7 +59,7 @@ jobs:
 
   backend:
     name: Neo4j Contracts
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     services:
       neo4j:
@@ -76,6 +79,8 @@ jobs:
       NEO4J_TEST_PASSWORD: synthetic-ci-only-password
       NEO4J_TEST_DATABASE: neo4j
     steps:
+      - name: Require unprivileged PID namespaces for storage lock tests
+        run: unshare --user --map-root-user --pid --fork --kill-child --mount-proc true
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -141,6 +146,8 @@ jobs:
         run: npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/engram-n8n" n8n@${{ matrix.n8n-version }}
       - name: Exercise packaged native Memory
         env:
+          # Reuse cached registry metadata across the twelve fresh package installs.
+          npm_config_prefer_offline: true
           ENGRAM_EXPECTED_N8N_VERSION: ${{ matrix.n8n-version }}
           ENGRAM_N8N_RUNTIME: ${{ runner.temp }}/engram-n8n
         run: node tests/native/run-contracts.cjs package-artifact

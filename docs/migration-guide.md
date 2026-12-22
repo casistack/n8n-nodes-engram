@@ -1,11 +1,12 @@
 # Migration Guide
 
-For the latest release, follow the [current upgrade instructions](../README.md#upgrading-to-v086). This guide preserves earlier upgrade, activation and recovery instructions. Use the sections relevant to your starting version and the features you enable; you do not need to install every intermediate release. Historical installation versions below describe those releases, not a recommendation to downgrade.
+For the latest release, follow the [current upgrade instructions](../README.md#upgrading-to-v090). This guide preserves earlier upgrade, activation and recovery instructions. Use the sections relevant to your starting version and the features you enable; you do not need to install every intermediate release. Historical installation versions below describe those releases, not a recommendation to downgrade.
 
 Keep all applicable storage compatibility and rollback restrictions when upgrading to a newer release. Never restore an old snapshot over newer conversations.
 
 ## Earlier Upgrade Instructions
 
+- [Upgrading to v0.8.6](#upgrading-to-v086)
 - [Upgrading to v0.8.5](#upgrading-to-v085)
 - [Upgrading to v0.8.4](#upgrading-to-v084)
 - [Upgrading to v0.8.3](#upgrading-to-v083)
@@ -19,6 +20,17 @@ Keep all applicable storage compatibility and rollback restrictions when upgradi
 - [Upgrading from v0.4.x](#upgrading-from-v04x)
 
 ---
+
+## Upgrading to v0.8.6
+
+This patch reduces repeated embedded-storage validation work during native automatic capture. Existing node versions, memory policies, models and saved defaults are unchanged. No new setting, memory reset, re-enrollment or re-extraction is required. Actual response times depend on the store, runtime and provider.
+
+1. Take fresh, consistent workflow and backend-native backups: complete embedded files or a Neo4j database backup. Preserve producer/storage mapping, logical store identity, namespaces, bindings and aliases.
+2. Install `n8n-nodes-engram@0.8.6`, restart n8n and refresh the editor. Start with an inactive workflow copy and a separately restored store whose logical ownership mapping is preserved.
+3. Verify normal and tool-assisted turns, accepted graph recall with the source absent from recent history, duplicate-event suppression and final-turn persistence before expanding the rollout. Optional native diagnostics remain disabled by default.
+
+See the [migration guide](migration-guide.md) for earlier upgrade steps, first-time profile activation, diagnostics and storage compatibility restrictions. Keep all existing forward-only and mixed-version restrictions. Prefer reverting explicit policy settings on a supported binary; never restore an old snapshot over newer conversations or discard autonomous metadata to downgrade.
+
 
 ## Upgrading to v0.8.5
 

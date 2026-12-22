@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { spawn, execFileSync } = require('child_process');
+const { spawn } = require('child_process');
 const assert = require('assert/strict');
 const { isDeepStrictEqual } = require('util');
 const { randomUUID, createHash } = require('crypto');
@@ -14,12 +14,7 @@ assert.ok(runtime, 'Explicit n8n runtime required');
 assert.ok(process.env.ENGRAM_TEST_PACKAGE, 'Explicit tested package required');
 const runtimeIdentity = getNativeRuntimeIdentity();
 const nodes = path.join(work, 'user/.n8n/nodes');
-fs.mkdirSync(nodes, { recursive: true });
-execFileSync(
-  'npm',
-  ['install', '--no-audit', '--no-fund', '--prefix', nodes, process.env.ENGRAM_TEST_PACKAGE],
-  { stdio: 'inherit' },
-);
+require('./install.cjs').provision(nodes);
 const root = path.join(nodes, 'node_modules/n8n-nodes-engram');
 const cli = path.join(runtime, 'node_modules/n8n/bin/n8n');
 const group = 'synthetic-native-memory';

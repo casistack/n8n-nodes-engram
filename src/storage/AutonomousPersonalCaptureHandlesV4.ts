@@ -111,6 +111,19 @@ import {
   resolveAutonomousPersonalExecutionBudgetV1,
 } from './AutonomousPersonalExecutionBudgetV1';
 import {
+  isAutonomousPersonalWorkerScopeV4,
+  recordAutonomousPersonalWorkerClaimV4,
+  recordAutonomousPersonalWorkerRetryableV4,
+  takeAutonomousPersonalResumeGrantV4,
+  type AutonomousPersonalResumeGrantV4,
+} from './AutonomousPersonalWorkerScopeV4';
+import {
+  AUTONOMOUS_PERSONAL_MAX_ATTEMPT_GENERATION_V4,
+  currentResumeAttemptV4,
+  isAutonomousPersonalRetryableProviderReasonV4,
+  isVerifiedLeasedResumeV4,
+} from '../schemas/AutonomousPersonalResumeV4.schema';
+import {
   checkAutonomousPersonalEntryLiveV1,
   clipAutonomousPersonalEntryToLeaseV1,
   readCurrentAutonomousPersonalEntryTimingV1,
@@ -180,6 +193,8 @@ interface AttemptRecord {
   readonly scope: AutonomousPersonalCaptureAttemptScopeV4;
   readonly lifetime?: NativeCaptureLifetimeV4;
   phase: 'issued' | 'in_transaction' | 'acknowledgement_unknown' | 'claimed' | 'closed';
+  /** Worker-only verified resume request (never authority by itself). */
+  readonly resumeGrant?: AutonomousPersonalResumeGrantV4;
   bound?: AutonomousPersonalCaptureBoundScopeV4;
   stagedFresh?: AutonomousPersonalCaptureStagedFreshV4;
   readbackStarted: boolean;
@@ -653,7 +668,7 @@ const claimedRuntimeResultSchema = z
     operationId: z.string().uuid(),
     descriptorHash: z.string().regex(/^[a-f0-9]{64}$/u),
     sourcePersistence: z.literal('persisted'),
-    claimKind: z.literal('initial'),
+    claimKind: z.enum(['initial', 'resume']),
     handle: z.custom<PrivateOneUseAutonomousPersonalCaptureLeaseHandleV4>(
       validateRuntimeLeaseHandle,
     ),
@@ -666,7 +681,8 @@ const claimedRuntimeResultSchema = z
       !lease ||
       result.sourceId !== lease.scope.sourceId ||
       result.operationId !== lease.scope.operationId ||
-      result.descriptorHash !== lease.stagedFresh.fence.descriptorHash
+      result.descriptorHash !== lease.stagedFresh.fence.descriptorHash ||
+      result.claimKind !== (lease.stagedFresh.kind === 'resume_candidate' ? 'resume' : 'initial')
     ) {
       context.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid initial lease result' });
     }
@@ -804,16 +820,24 @@ function mintAttemptV4(
     });
   const descriptor = compileAutonomousPersonalDescriptorV4(startData.request.settings);
   const deadlineAtMonotonicMs = startedAtMonotonicMs + descriptor.invocationDeadlineMs;
+  // Outside the fixed worker scope there is never a grant: the initial path is unchanged.
+  const grant = takeAutonomousPersonalResumeGrantV4(owner, {
+    namespace: startData.request.namespace,
+    issuer: startData.request.issuer,
+    actorReference: startData.request.actorReference,
+    turn: startData.request.turn,
+  });
   const scope = deepFreeze(
     AutonomousPersonalCaptureAttemptScopeV4OwnedDataSchema.parse({
       ...startData,
       descriptor,
-      sourceId: generateUuid(),
-      operationId: generateUuid(),
+      sourceId: grant ? grant.sourceId : generateUuid(),
+      operationId: grant ? grant.operationId : generateUuid(),
       leaseToken: generateUuid(),
       invocationNonce: generateUuid(),
       startedAtMonotonicMs,
       deadlineAtMonotonicMs,
+      ...(grant ? { resume: true } : {}),
     }),
   );
   const key = Object.freeze({}) as PrivateAutonomousPersonalCaptureAttemptV4;
@@ -823,6 +847,7 @@ function mintAttemptV4(
     lifetime,
     phase: 'issued',
     readbackStarted: false,
+    ...(grant ? { resumeGrant: grant } : {}),
   });
   return key;
 }
@@ -1019,6 +1044,28 @@ export async function prepareNativeAutonomousPersonalCaptureProviderV4(
     const handle = begin.result.handle;
     const live = cancellationResultIfNeededV4(lifetime);
     if (live) return live;
+    // Worker-only: a retryable provider outcome on a NON-final attempt is recorded as data and the
+    // operation stays leased (no terminal seal). Outside the worker scope, or on the final attempt,
+    // the existing source-only terminal sealing below is unchanged.
+    const retryableDeferral = (
+      reason: string,
+    ): AutonomousPersonalCaptureProviderV4Result | null => {
+      if (!isAutonomousPersonalRetryableProviderReasonV4(reason)) return null;
+      if (!isAutonomousPersonalWorkerScopeV4(storageOwner)) return null;
+      const lease = leaseHandles.get(handle);
+      if (!lease || lease.owner !== storageOwner) return null;
+      const generation = lease.stagedFresh.operation.generation;
+      if (generation >= AUTONOMOUS_PERSONAL_MAX_ATTEMPT_GENERATION_V4) return null;
+      if (
+        !recordAutonomousPersonalWorkerRetryableV4(storageOwner, {
+          reason,
+          generation,
+          operationId: lease.scope.operationId,
+        })
+      )
+        return null;
+      return providerFalseResultV4('in_progress');
+    };
 
     let expectedProviderReference;
     try {
@@ -1175,6 +1222,8 @@ export async function prepareNativeAutonomousPersonalCaptureProviderV4(
     const providerSubdeadline = overallDeadline - preflight.descriptor.finalizationReserveMs;
     const remaining = providerSubdeadline - now;
     if (remaining <= 0) {
+      const retry = retryableDeferral('provider_subdeadline');
+      if (retry) return retry;
       const stage = sealAutonomousPersonalCaptureProviderStageV4(storageOwner, handle, preflight, {
         kind: 'deferred',
         reason: 'provider_subdeadline',
@@ -1298,6 +1347,8 @@ export async function prepareNativeAutonomousPersonalCaptureProviderV4(
     const afterProvider = cancellationResultIfNeededV4(lifetime);
     if (afterProvider) return afterProvider;
     if (deferredReason) {
+      const retry = retryableDeferral(deferredReason);
+      if (retry) return retry;
       const stage = sealAutonomousPersonalCaptureProviderStageV4(storageOwner, handle, preflight, {
         kind: 'deferred',
         reason: deferredReason,
@@ -1488,6 +1539,17 @@ export function bindAutonomousPersonalCapturePreflightV4(
     };
     const stableBeginHash = hashAutonomousPersonalStableRequestV4({ request, context });
     const attemptHash = hashAutonomousPersonalAttemptV4(context);
+    const grant = record.resumeGrant;
+    if (
+      grant &&
+      (record.scope.resume !== true ||
+        grant.storeHash !== preflight.storeHash ||
+        grant.beginCallHash !== stableBeginHash ||
+        grant.descriptorHash !== hashAutonomousPersonalDescriptorV4(record.scope.descriptor) ||
+        grant.operationId !== record.scope.operationId ||
+        grant.sourceId !== record.scope.sourceId)
+    )
+      throw new Error('resume_grant_mismatch');
     boundValue = deepFreeze(
       AutonomousPersonalCaptureBoundScopeV4OwnedDataSchema.parse({
         request,
@@ -1501,6 +1563,7 @@ export function bindAutonomousPersonalCapturePreflightV4(
         attemptHash,
         startedAtMonotonicMs: record.scope.startedAtMonotonicMs,
         deadlineAtMonotonicMs: record.scope.deadlineAtMonotonicMs,
+        ...(record.scope.resume === true ? { resume: true } : {}),
       }),
     );
   } catch {
@@ -1539,6 +1602,12 @@ export function stageFreshAutonomousPersonalCaptureV4(
       'beginRequest',
     );
     const candidate = AutonomousPersonalCaptureStagedFreshV4OwnedDataSchema.parse(candidateOwned);
+    if (record.bound.resume === true || candidate.kind === 'resume_candidate') {
+      // Distinct verified resume variant: the stored source is reused, never recompiled.
+      if (!stagedResumeMatchesV4(record, candidate)) throw fixedError('conflict');
+      record.stagedFresh = deepFreeze(candidate);
+      return;
+    }
     const fresh = compileAutonomousPersonalFreshSourceV4({
       request: record.bound.request,
       context: record.bound.context,
@@ -1628,6 +1697,76 @@ export function stageFreshAutonomousPersonalCaptureV4(
   }
 }
 
+function stagedResumeMatchesV4(
+  record: AttemptRecord,
+  candidate: AutonomousPersonalCaptureStagedFreshV4,
+): boolean {
+  const bound = record.bound;
+  const grant = record.resumeGrant;
+  if (
+    !bound ||
+    !grant ||
+    bound.resume !== true ||
+    record.scope.resume !== true ||
+    candidate.kind !== 'resume_candidate'
+  )
+    return false;
+  const operation = candidate.operation;
+  const episode = candidate.episode;
+  const fence = candidate.fence;
+  if (operation.state !== 'leased' || !isVerifiedLeasedResumeV4(operation)) return false;
+  const current = currentResumeAttemptV4(operation);
+  let rebuilt;
+  try {
+    rebuilt = reconstructAutonomousPersonalStoredSourceIdentityV4({
+      source: episode,
+      descriptor: operation.descriptor,
+    });
+  } catch {
+    return false;
+  }
+  const identity = operation.identity;
+  const context = bound.context;
+  return (
+    current !== undefined &&
+    current.attemptHash === bound.attemptHash &&
+    current.at === operation.lease.acquiredAt &&
+    operation.generation === grant.observedGeneration + 1 &&
+    operation.generation <= AUTONOMOUS_PERSONAL_MAX_ATTEMPT_GENERATION_V4 &&
+    operation.lastObservedAt === operation.lease.acquiredAt &&
+    operation.operationId === bound.operationId &&
+    operation.operationId === grant.operationId &&
+    identity.sourceId === bound.sourceId &&
+    episode.uuid === bound.sourceId &&
+    episode.created_at === operation.createdAt &&
+    canonical(identity) === canonical(rebuilt.tuple.identity) &&
+    identity.storeHash === context.storeHash &&
+    identity.namespace === context.namespace &&
+    identity.issuer === context.issuer &&
+    identity.actorReference === context.actorReference &&
+    identity.turn === context.turn &&
+    canonical(identity.binding) === canonical(context.binding) &&
+    identity.sourceHash === grant.sourceHash &&
+    identity.descriptorHash === grant.descriptorHash &&
+    identity.descriptorHash === hashAutonomousPersonalDescriptorV4(bound.descriptor) &&
+    canonical(operation.descriptor) === canonical(bound.descriptor) &&
+    operation.beginCallHash === bound.stableBeginHash &&
+    operation.beginCallHash === grant.beginCallHash &&
+    operation.lease.token === bound.leaseToken &&
+    fence.claimKind === 'resume' &&
+    fence.generation === operation.generation &&
+    fence.operationId === bound.operationId &&
+    fence.sourceId === bound.sourceId &&
+    fence.token === bound.leaseToken &&
+    fence.beginCallHash === bound.stableBeginHash &&
+    fence.sourceHash === identity.sourceHash &&
+    fence.envelopeHash === hashAutomaticCaptureV2(rebuilt.tuple.envelope) &&
+    fence.descriptorHash === identity.descriptorHash &&
+    fence.identityHash === hashAutomaticCaptureV2(identity) &&
+    fence.planTimestamp === operation.lease.renewedAt
+  );
+}
+
 /** Begin the single readback after the fixed writer reports its outcome. */
 export function beginAutonomousPersonalCaptureReadbackV4(
   storageOwner: object,
@@ -1674,9 +1813,13 @@ export function issueInitialAutonomousPersonalCaptureHandleV4(
     checkRecord(record);
     const actualOwned = cloneBoundedAutomaticCaptureJson<unknown>(actualValue, 'beginRequest');
     const actual = AutonomousPersonalCaptureSnapshotPreparationV4OwnedDataSchema.parse(actualOwned);
-    if (actual.kind !== 'same_initial_scope_candidate') return null;
-    const sameScopeActual = actual as AutonomousPersonalCaptureSameInitialScopeV4;
     const staged = record.stagedFresh;
+    const expectedKind =
+      staged.kind === 'resume_candidate'
+        ? 'same_resume_scope_candidate'
+        : 'same_initial_scope_candidate';
+    if (actual.kind !== expectedKind) return null;
+    const sameScopeActual = actual as AutonomousPersonalCaptureSameInitialScopeV4;
     if (
       canonical(sameScopeActual.episode) !== canonical(staged.episode) ||
       canonical(sameScopeActual.fence) !== canonical(staged.fence) ||
@@ -1695,6 +1838,12 @@ export function issueInitialAutonomousPersonalCaptureHandleV4(
       consumed: false,
     });
     record.phase = 'claimed';
+    recordAutonomousPersonalWorkerClaimV4(storageOwner, {
+      claimKind: staged.kind === 'resume_candidate' ? 'resume' : 'initial',
+      generation: staged.operation.generation,
+      operationId: staged.operation.operationId,
+      sourceId: staged.episode.uuid,
+    });
     return handle;
   } catch (error) {
     if (getAutonomousPersonalCaptureFailureKindV4(error) === 'budget_exhausted') {
@@ -1715,7 +1864,8 @@ function matchesStagedOperation(
     actual.state !== 'leased' ||
     actual.createdAt !== staged.createdAt ||
     actual.beginCallHash !== staged.beginCallHash ||
-    actual.generation !== 1 ||
+    actual.generation !==
+      (staged.state === 'leased' && staged.lease.claimKind === 'resume' ? staged.generation : 1) ||
     actual.retryCount !== 0 ||
     actual.overflowCount !== staged.overflowCount ||
     typeof actual.auditTruncated !== 'boolean' ||
@@ -1729,6 +1879,18 @@ function matchesStagedOperation(
     actual.attempts.filter((entry) => entry.disposition === 'claim_won').length !== 1
   ) {
     return false;
+  }
+  if ('lease' in staged && staged.lease.claimKind === 'resume') {
+    // The resume prefix (including its own resumed attempt) is append-only.
+    if (
+      actual.attempts.length < staged.attempts.length ||
+      staged.attempts.some(
+        (entry, index) => canonical(entry) !== canonical(actual.attempts[index]),
+      ) ||
+      actual.lastResumeCause !== staged.lastResumeCause ||
+      !isVerifiedLeasedResumeV4(actual)
+    )
+      return false;
   }
   return true;
 }
@@ -1834,7 +1996,7 @@ function matchesProviderPreflightOperationV4(
     actual.state !== 'leased' ||
     actual.createdAt !== staged.createdAt ||
     actual.beginCallHash !== scope.stableBeginHash ||
-    actual.generation !== 1 ||
+    actual.generation !== (scope.resume === true ? staged.generation : 1) ||
     actual.retryCount !== 0 ||
     canonical(actual.identity) !== canonical(staged.identity) ||
     canonical(actual.descriptor) !== canonical(staged.descriptor) ||
@@ -1848,7 +2010,10 @@ function matchesProviderPreflightOperationV4(
     ) ||
     actual.attempts[0]?.disposition !== 'claim_won' ||
     actual.attempts[0]?.at !== actual.createdAt ||
-    actual.attempts[0]?.attemptHash !== scope.attemptHash ||
+    (scope.resume === true
+      ? !isVerifiedLeasedResumeV4(actual) ||
+        currentResumeAttemptV4(actual)?.attemptHash !== scope.attemptHash
+      : actual.attempts[0]?.attemptHash !== scope.attemptHash) ||
     actual.attempts.filter((attempt) => attempt.disposition === 'claim_won').length !== 1 ||
     actual.overflowCount < staged.overflowCount ||
     Date.parse(actual.lastObservedAt) < Date.parse(staged.lastObservedAt)
@@ -1903,11 +2068,16 @@ export function bindAutonomousPersonalCaptureProviderPreflightV4(
     observation.operation.identity.sourceId !== scope.sourceId ||
     observation.operation.lease.token !== scope.leaseToken ||
     observation.operation.beginCallHash !== scope.stableBeginHash ||
-    observation.operation.attempts[0]?.attemptHash !== scope.attemptHash ||
+    (scope.resume === true
+      ? currentResumeAttemptV4(observation.operation)?.attemptHash !== scope.attemptHash ||
+        observation.operation.lease.claimKind !== 'resume' ||
+        staged.kind !== 'resume_candidate'
+      : observation.operation.attempts[0]?.attemptHash !== scope.attemptHash ||
+        observation.operation.lease.renewedAt !== observation.source.created_at ||
+        staged.kind !== 'initial_candidate') ||
     observation.source.uuid !== scope.sourceId ||
     observation.source.group_id !== scope.context.namespace ||
     observation.operation.createdAt !== observation.source.created_at ||
-    observation.operation.lease.renewedAt !== observation.source.created_at ||
     observation.readStartedAtMonotonicMs < scope.startedAtMonotonicMs ||
     observation.readStartedAtMonotonicMs > performance.now()
   ) {
@@ -1949,8 +2119,12 @@ export function bindAutonomousPersonalCaptureProviderPreflightV4(
         descriptorHash: rebuilt.tuple.owner.descriptorHash,
         beginCallHash: observation.operation.beginCallHash,
         identityHash: hashAutomaticCaptureV2(observation.operation.identity),
-        attemptHash: observation.operation.attempts[0]!.attemptHash,
+        attemptHash:
+          scope.resume === true
+            ? currentResumeAttemptV4(observation.operation)!.attemptHash
+            : observation.operation.attempts[0]!.attemptHash,
         leaseRenewedAt: observation.operation.lease.renewedAt,
+        ...(scope.resume === true ? { claimKind: 'resume' as const } : {}),
       },
     });
   } catch {

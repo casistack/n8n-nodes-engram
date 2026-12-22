@@ -88,3 +88,11 @@ export * from './AutomaticClaim.schema';
 export * from './AutomaticLedger.schema';
 export * from './AutomaticRuntime.schema';
 export * from './ExtractionBudget.schema';
+
+export {
+  DeferredMemoryModeSchema,
+  DeferredMemoryConfigSchema,
+  type DeferredMemoryMode,
+  type DeferredMemoryConfig,
+  type DeferredMemoryConfigInput,
+} from './DeferredMemoryConfig.schema';

@@ -1,3 +1,4 @@
+import type { AutonomousPersonalExhaustedResolveV4Result } from './AutonomousPersonalExhaustedResolveV4';
 import type { StorageObservation } from '../schemas/StorageObservation.schema';
 import type {
   AutomaticBindingCommand,
@@ -245,7 +246,14 @@ export interface StorageSchemaMigrationResult {
 }
 
 export interface IGraphStorage {
-  /** Fixed native V4 entry only; the opaque attempt is not JSON or permission. */
+  /**
+   * Fixed native V4 entry only; the opaque attempt is not JSON or permission. Both backends implement
+   * two distinct verified claim variants with identical observable contracts: the unchanged initial
+   * claim (generation 1, fresh source) and, only for an attempt minted inside the fixed deferred-worker
+   * scope with a resume grant, a resume of the SAME stored operation/source after its graph lease
+   * expired (generation 2..4, new token, `claimKind: 'resume'`). Committed/cancelled operations are
+   * never reopened.
+   */
   beginAndClaimAutonomousPersonalCaptureV4?(
     input: unknown,
     attempt: unknown,
@@ -295,6 +303,21 @@ export interface IGraphStorage {
   resumeAutomaticCaptureV2?(
     request: AutomaticCaptureAdminFenceRequestV2,
   ): Promise<AutomaticCaptureResumeInternalResultV2>;
+  /**
+   * Explicit operator resolution of an exhausted (generation-max, expired, non-terminal) V4 human operation into the
+   * existing cancelled terminal. Identical observable contract on both backends; idempotent on the same audit hash.
+   */
+  resolveExhaustedAutonomousPersonalCaptureV4?(
+    request: unknown,
+  ): Promise<AutonomousPersonalExhaustedResolveV4Result>;
+  /**
+   * plan087 R88 strict variant: the same cancelled terminal for an exhausted operation admitted under an EARLIER
+   * revision of the same binding, proven from the current binding record (see
+   * prepareAutonomousPersonalRetiredBindingResolveV4). The variant above is unchanged.
+   */
+  resolveRetiredBindingAutonomousPersonalCaptureV4?(
+    request: unknown,
+  ): Promise<AutonomousPersonalExhaustedResolveV4Result>;
   cancelAutomaticCaptureV2?(
     request: AutomaticCaptureAdminFenceRequestV2,
   ): Promise<AutomaticCaptureCancelInternalResultV2>;
@@ -424,7 +447,16 @@ export interface IGraphStorage {
   // === Graph Management ===
   clearGroup(groupId: string, options?: QueueClearOptions): Promise<void>;
   clearAll(options?: QueueClearOptions): Promise<void>;
+  /**
+   * Internal and read-oriented snapshot of the graph. It does not include data held outside the graph (for example
+   * an opt-in deferred journal); user-facing exports must call assertCompleteGraphExport first.
+   */
   exportGraph(groupId?: string): Promise<GraphData>;
+  /**
+   * Refuses when a graph-only export would silently omit data stored outside the graph. Backends without such data
+   * may omit this method.
+   */
+  assertCompleteGraphExport?(operation: string): Promise<void>;
   importGraph(data: ImportGraphData): Promise<void>;
   getStats(groupId?: string): Promise<GraphStats>;
   getMigrationStatus(): Promise<StorageMigrationStatus>;

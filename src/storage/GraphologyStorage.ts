@@ -68,6 +68,21 @@ import {
   validateOwnedAutonomousPersonalRecordGraphV4,
 } from './AutonomousPersonalRecordIntegrityV4';
 import type { AutonomousPersonalTypedSyntaxWorkV1 } from '../schemas/AutonomousPersonalTypedSyntaxV1.schema';
+import { assertNoDeferredSidecar } from './DeferredSidecarGuard';
+import {
+  assertDeferredWorkerPersist,
+  consumeDeferredSnapshotTokenV1,
+  issueDeferredSnapshotTokenV1,
+  type DeferredSnapshotHookV1,
+  type DeferredSnapshotTokenV1,
+} from './DeferredSnapshotToken';
+import {
+  acquirePersistLockV2,
+  assertPersistLockOwned,
+  lifecycleIntentError,
+  lifecycleIntentPending,
+  type PersistLockOwner,
+} from './PersistLockV2';
 import {
   AutonomousPersonalCaptureProviderPreflightV4Schema,
   AutonomousPersonalCaptureProviderObservationV4Schema,
@@ -115,7 +130,7 @@ import type {
 import { MultiDirectedGraph } from 'graphology';
 import * as fs from 'fs';
 import * as path from 'path';
-import { createHash } from 'crypto';
+import { createHash, timingSafeEqual } from 'crypto';
 import { generateUuid } from '../utils/uuid';
 import { nowIso, isOlderThanDays, isWithinDateRange } from '../utils/temporal';
 import { MinisearchProvider } from '../search/MinisearchProvider';
@@ -185,6 +200,11 @@ import {
 } from './AutomaticIdentity';
 import { AutomaticWriteOwnerSchema } from '../schemas/AutomaticClaim.schema';
 import { AutomaticBindingCommandSchema } from '../schemas/AutomaticOperations.schema';
+import {
+  prepareAutonomousPersonalExhaustedResolveV4,
+  prepareAutonomousPersonalRetiredBindingResolveV4,
+  type AutonomousPersonalExhaustedResolveV4Result,
+} from './AutonomousPersonalExhaustedResolveV4';
 import type {
   AutomaticBindingCommand,
   AutomaticBindingRecord,
@@ -224,7 +244,10 @@ import {
 } from './AutomaticClaimReadScope';
 import type { AutomaticClaimReadResult } from '../schemas/AutomaticClaimRead.schema';
 import type { AutomaticCaptureTerminalReceiptV2 } from '../schemas/AutomaticCaptureReceipt.schema';
-import { CompositionalRetrievalSnapshotV3Schema } from '../schemas/CompositionalRetrievalSnapshotV3.schema';
+import {
+  CompositionalRetrievalSnapshotV3Schema,
+  InternalImmutableCompositionalRetrievalSnapshotV3Schema,
+} from '../schemas/CompositionalRetrievalSnapshotV3.schema';
 import type { CompositionalRetrievalSnapshotResultV3 } from '../schemas/CompositionalRetrievalSnapshotV3.schema';
 import {
   AutomaticCaptureBeginRequestV2Schema,
@@ -941,6 +964,8 @@ export class GraphologyStorage implements IGraphStorage {
   private automaticOperations: AutomaticLedger | undefined;
   private searchProvider: MinisearchProvider;
   private persistPath: string | undefined;
+  /** Ownership of the current persist-lock hold, checked again immediately before the graph file is replaced. */
+  private readonly persistLockOwnerV2: PersistLockOwner = {};
   private extractionObservers = new AsyncLocalStorage<(value: StorageObservation) => void>();
   async withExtractionDiagnostics<T>(
     observer: (value: StorageObservation) => void,
@@ -980,6 +1005,8 @@ export class GraphologyStorage implements IGraphStorage {
         readonly byteLength: number;
         readonly digest: Buffer;
         readonly graph: GraphData;
+        /** File signature under which exactly these bytes were verified (deferred snapshot tokens only). */
+        readonly verifiedSignature?: string;
       }
     | undefined;
   /** Benchmark-only bounded counters; no hashes, paths or content. */
@@ -2020,6 +2047,63 @@ export class GraphologyStorage implements IGraphStorage {
       : resultSchema.parse({ ...prepared.decision, eligibleFirstCommit: false });
   }
 
+  /**
+   * Explicit operator resolution of an exhausted V4 human operation (see AutonomousPersonalExhaustedResolveV4).
+   * One durable write under the graph write lock, or none. Grants no processing permission.
+   */
+  async resolveExhaustedAutonomousPersonalCaptureV4(
+    input: unknown,
+  ): Promise<AutonomousPersonalExhaustedResolveV4Result> {
+    const storeHash = this.persistPath ? embeddedAutomaticCaptureStoreHash(this.persistPath) : null;
+    if (!this.initialized || !storeHash)
+      return Object.freeze({ kind: 'refused', reason: 'unsupported_mode' });
+    const prepared = await this.runMutation(
+      async () => {
+        const graph = await this.exportGraph();
+        if (graph.group_id === undefined) delete graph.group_id;
+        const candidate = prepareAutonomousPersonalExhaustedResolveV4(graph, input, {
+          storeHash,
+          backendNow: nowIso(),
+        });
+        if (candidate.kind === 'prepared') this.replaceGraphData(candidate.graph);
+        return candidate;
+      },
+      {
+        durable: true,
+        captureRecords: 'lossless',
+        shouldWriteSnapshot: (candidate) => candidate.kind === 'prepared',
+      },
+    );
+    return prepared.result;
+  }
+
+  /** plan087 R88 strict retired-binding variant; same transaction/lock/clock pattern as the method above. */
+  async resolveRetiredBindingAutonomousPersonalCaptureV4(
+    input: unknown,
+  ): Promise<AutonomousPersonalExhaustedResolveV4Result> {
+    const storeHash = this.persistPath ? embeddedAutomaticCaptureStoreHash(this.persistPath) : null;
+    if (!this.initialized || !storeHash)
+      return Object.freeze({ kind: 'refused', reason: 'unsupported_mode' });
+    const prepared = await this.runMutation(
+      async () => {
+        const graph = await this.exportGraph();
+        if (graph.group_id === undefined) delete graph.group_id;
+        const candidate = prepareAutonomousPersonalRetiredBindingResolveV4(graph, input, {
+          storeHash,
+          backendNow: nowIso(),
+        });
+        if (candidate.kind === 'prepared') this.replaceGraphData(candidate.graph);
+        return candidate;
+      },
+      {
+        durable: true,
+        captureRecords: 'lossless',
+        shouldWriteSnapshot: (candidate) => candidate.kind === 'prepared',
+      },
+    );
+    return prepared.result;
+  }
+
   async resumeAutomaticCaptureV2(
     input: AutomaticCaptureAdminFenceRequestV2,
   ): Promise<AutomaticCaptureResumeInternalResultV2> {
@@ -2240,10 +2324,109 @@ export class GraphologyStorage implements IGraphStorage {
     }
   }
 
+  /**
+   * Deferred memory only: the unchanged owned-snapshot read (same in-process queue, cross-process persist lock, refresh,
+   * stable-file and integrity verification) with a synchronous callback on the checked graph. Journal steps run inside
+   * this callback, so every journal effect is ordered after the verified graph state (graph -> journal).
+   */
+  async readDeferredOwnedSnapshotV1<T>(
+    read: (graph: GraphData) => T,
+    options: { readonly operation: string },
+  ): Promise<T> {
+    if (typeof read !== 'function' || typeof options?.operation !== 'string')
+      throw new Error('Engram storage: invalid deferred snapshot hook');
+    return this.readOwnedSnapshotV4(read, { operation: options.operation });
+  }
+
+  /**
+   * Deferred memory only: a short graph-lock hold proving the store is still byte-identical to a snapshot verified
+   * earlier in this operation (token from readCompositionalRetrievalSnapshotV3), without re-parsing it. Same queue and
+   * cross-process lock as readOwnedSnapshotV4. The synchronous hook runs only when the file has the token's exact
+   * length, sha256 and the signature the bytes were verified under, unchanged across the read; otherwise
+   * {status:'changed'} (or 'unavailable' on a read/lock failure) asks the caller for a full snapshot. The token is
+   * consumed before any await. Hook errors propagate. No migration, cache, graph or status side effect.
+   */
+  async readUnchangedSnapshotV1<T>(
+    token: DeferredSnapshotTokenV1,
+    hook: () => T,
+  ): Promise<
+    | { readonly status: 'unchanged'; readonly value: T }
+    | { readonly status: 'changed' | 'unavailable' }
+  > {
+    const record = consumeDeferredSnapshotTokenV1(this, this.persistPath, token);
+    if (record === undefined || typeof hook !== 'function' || typeof this.persistPath !== 'string')
+      throw new Error('Engram storage: invalid deferred snapshot hook');
+    const persistPath = this.persistPath;
+    this.assertRecoveryReady();
+    const previousMutation = this.mutationTail;
+    let releaseQueue!: () => void;
+    this.mutationTail = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    await previousMutation;
+    let releaseFileLock: () => Promise<void> = async () => {};
+    try {
+      let same = false;
+      try {
+        releaseFileLock = await this.acquirePersistLock(undefined);
+        this.assertQueueFilePresent();
+        const file = await fs.promises.open(persistPath, 'r');
+        let opened: fs.BigIntStats;
+        let bytes: Buffer | undefined;
+        try {
+          opened = await file.stat({ bigint: true });
+          if (opened.isFile() && opened.size === BigInt(record.byteLength))
+            bytes = await file.readFile();
+        } finally {
+          await file.close();
+        }
+        if (bytes !== undefined && bytes.length === record.byteLength) {
+          const digest = createHash('sha256').update(bytes).digest();
+          const after = await fs.promises.stat(persistPath, { bigint: true });
+          const signature = automaticClaimFileSignature(opened);
+          same =
+            digest.length === record.digest.length &&
+            timingSafeEqual(digest, record.digest) &&
+            signature === automaticClaimFileSignature(after) &&
+            signature === record.signature;
+        }
+      } catch {
+        return Object.freeze({ status: 'unavailable' as const });
+      }
+      if (!same || this.recoveryRequired) return Object.freeze({ status: 'changed' as const });
+      const value = hook();
+      if (value instanceof Promise)
+        throw new Error('Engram storage: read callback must be synchronous');
+      return Object.freeze({ status: 'unchanged' as const, value });
+    } finally {
+      try {
+        await releaseFileLock();
+      } finally {
+        releaseQueue();
+      }
+    }
+  }
+
+  /**
+   * `underLock` (deferred memory only) runs synchronously inside this snapshot's callback, while the graph lock is
+   * held and after the unchanged lock/refresh/stable-file/integrity verification, before the export. It receives the
+   * verified graph and a branded one-use token of the exact bytes verified. Absent, behaviour is unchanged.
+   * With a hook, a snapshot result's graph is deep-frozen, privately branded DATA (never freshness or authority).
+   */
   async readCompositionalRetrievalSnapshotV3(
     scope: AutomaticClaimReadScope,
+    underLock?: DeferredSnapshotHookV1,
   ): Promise<CompositionalRetrievalSnapshotResultV3> {
+    if (underLock !== undefined && typeof underLock !== 'function')
+      throw new Error('Engram storage: invalid deferred snapshot hook');
     const resultSchema = CompositionalRetrievalSnapshotV3Schema;
+    // Deferred-hook callers only: the same lossless validator, deep-frozen and branded so the
+    // parent's existing reparse takes its O(1) path. DATA ownership only; never freshness,
+    // binding or authority. Without a hook the public mutable result is unchanged.
+    const snapshotSchema =
+      underLock !== undefined
+        ? InternalImmutableCompositionalRetrievalSnapshotV3Schema
+        : resultSchema;
     const failure = (
       status: 'deferred' | 'unavailable' | 'invalid',
       reason: string,
@@ -2309,8 +2492,20 @@ export class GraphologyStorage implements IGraphStorage {
     try {
       check();
       const result = await this.readOwnedSnapshotV4(
-        () => {
+        (owned) => {
           check();
+          if (underLock !== undefined) {
+            const cached = this.immutableReadCacheV4;
+            if (
+              !cached ||
+              cached.persistPath !== this.persistPath ||
+              cached.graph !== owned ||
+              typeof cached.verifiedSignature !== 'string'
+            )
+              throw new Error('Engram storage: deferred snapshot token unavailable');
+            underLock(owned, issueDeferredSnapshotTokenV1(this, cached));
+            check();
+          }
           // The read frame just refreshed Core under the same lock. Export synchronously
           // so no caller can change its live records before the result schema owns them.
           this.assertLoaded();
@@ -2332,7 +2527,7 @@ export class GraphologyStorage implements IGraphStorage {
               return episode;
             });
           check();
-          const parsed = resultSchema.safeParse({
+          const parsed = snapshotSchema.safeParse({
             status: 'snapshot',
             graph,
             backendNow: nowIso(),
@@ -2762,6 +2957,7 @@ export class GraphologyStorage implements IGraphStorage {
                 attemptHash: scope.attemptHash,
                 backendNow,
                 previousEpisodeId: this.findLatestEpisode(scope.request.namespace)?.uuid ?? null,
+                ...(scope.resume === true ? { resume: true as const } : {}),
               },
               graph,
               check,
@@ -2769,7 +2965,12 @@ export class GraphologyStorage implements IGraphStorage {
             check();
             if (prepared.kind === 'no_write')
               return { kind: 'decision' as const, result: prepared.resultProjection };
-            if (prepared.kind !== 'same_initial_scope_candidate')
+            if (
+              prepared.kind !==
+              (scope.resume === true
+                ? 'same_resume_scope_candidate'
+                : 'same_initial_scope_candidate')
+            )
               return { kind: 'decision' as const, result: stopped('conflict') };
             const binding = findAutomaticBinding(
               graph,
@@ -3199,6 +3400,7 @@ export class GraphologyStorage implements IGraphStorage {
             attemptHash: scope.attemptHash,
             backendNow: nowIso(),
             previousEpisodeId: this.findLatestEpisode(request.namespace)?.uuid ?? null,
+            ...(scope.resume === true ? { resume: true as const } : {}),
           },
           graph,
           check,
@@ -3232,6 +3434,27 @@ export class GraphologyStorage implements IGraphStorage {
                 stageFreshAutonomousPersonalCaptureV4(this, attempt, candidate);
                 freshStaged = true;
                 this.replaceGraphData(validated);
+              } else if (candidate.kind === 'resume_candidate') {
+                // Distinct verified resume: replace only the same operation row (new generation and
+                // token). The stored source episode is reused byte-for-byte and never rewritten.
+                const next: GraphData = {
+                  ...graph,
+                  automatic_operations_v1: {
+                    version: 1,
+                    operations: (graph.automatic_operations_v1?.operations ?? []).map(
+                      (operation) =>
+                        operation.operationId === candidate.operation.operationId
+                          ? candidate.operation
+                          : operation,
+                    ),
+                  },
+                };
+                const validated = validateAutomaticCaptureCandidate(next, check);
+                if (!validated)
+                  return { kind: 'no_write' as const, resultProjection: stopped('capacity') };
+                stageFreshAutonomousPersonalCaptureV4(this, attempt, candidate);
+                freshStaged = true;
+                this.replaceGraphData(validated);
               } else if (candidate.kind === 'audit_candidate') {
                 const next: GraphData = {
                   ...graph,
@@ -3252,7 +3475,9 @@ export class GraphologyStorage implements IGraphStorage {
               }
               check();
               mutationPrepared =
-                candidate.kind === 'initial_candidate' || candidate.kind === 'audit_candidate';
+                candidate.kind === 'initial_candidate' ||
+                candidate.kind === 'resume_candidate' ||
+                candidate.kind === 'audit_candidate';
               return candidate;
             });
           },
@@ -3263,7 +3488,9 @@ export class GraphologyStorage implements IGraphStorage {
             requireExistingSnapshot: true,
             nativeOperationSnapshot: true,
             shouldWriteSnapshot: (candidate) =>
-              candidate.kind === 'initial_candidate' || candidate.kind === 'audit_candidate',
+              candidate.kind === 'initial_candidate' ||
+              candidate.kind === 'resume_candidate' ||
+              candidate.kind === 'audit_candidate',
           },
         );
         acknowledged = true;
@@ -3301,7 +3528,13 @@ export class GraphologyStorage implements IGraphStorage {
               check();
               if (observed.kind === 'no_write')
                 return resultSchema.parse(observed.resultProjection);
-              if (observed.kind !== 'same_initial_scope_candidate') return stopped('conflict');
+              if (
+                observed.kind !==
+                (scope.resume === true
+                  ? 'same_resume_scope_candidate'
+                  : 'same_initial_scope_candidate')
+              )
+                return stopped('conflict');
               const handle = issueInitialAutonomousPersonalCaptureHandleV4(this, attempt, observed);
               if (!handle) return stopped('conflict');
               return resultSchema.parse({
@@ -3311,7 +3544,7 @@ export class GraphologyStorage implements IGraphStorage {
                 operationId: scope.operationId,
                 descriptorHash: observed.fence.descriptorHash,
                 sourcePersistence: 'persisted',
-                claimKind: 'initial',
+                claimKind: scope.resume === true ? 'resume' : 'initial',
                 eligibleFirstCommit: false,
                 handle,
               });
@@ -4106,7 +4339,12 @@ export class GraphologyStorage implements IGraphStorage {
     uuid: string,
     options: DeleteEpisodeOptions = {},
   ): Promise<DeleteEpisodeResult> {
-    return this.runMutation(() => this.deleteEpisodeInternal(uuid, options));
+    assertNoDeferredSidecar(this.persistPath, 'episode deletion');
+    return this.runMutation(() => {
+      // Re-checked under the store lock: a deferred admission creates its journal while holding the same lock.
+      assertNoDeferredSidecar(this.persistPath, 'episode deletion');
+      return this.deleteEpisodeInternal(uuid, options);
+    });
   }
 
   async purgeEpisodes(
@@ -4114,11 +4352,14 @@ export class GraphologyStorage implements IGraphStorage {
     filters: EpisodeFilterOptions,
     options: PurgeEpisodesOptions,
   ): Promise<PurgeEpisodesResult> {
+    assertNoDeferredSidecar(this.persistPath, 'episode purge');
     if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 10000) {
       throw new Error('Episode purge limit must be an integer between 1 and 10000');
     }
 
     const execute = (): PurgeEpisodesResult => {
+      // Re-checked under the store lock (see deleteEpisode).
+      assertNoDeferredSidecar(this.persistPath, 'episode purge');
       const matches = this.collectEpisodes(groupId, {
         ...filters,
         offset: 0,
@@ -4607,7 +4848,10 @@ export class GraphologyStorage implements IGraphStorage {
   }
   async clearGroup(groupId: string, options: QueueClearOptions = {}): Promise<void> {
     const reviewed = QueueClearOptionsSchema.parse(options).allowQueued;
+    assertNoDeferredSidecar(this.persistPath, 'clear group');
     await this.runMutation(() => {
+      // Re-checked under the store lock (see deleteEpisode).
+      assertNoDeferredSidecar(this.persistPath, 'clear group');
       const episodes = this.collectEpisodes(groupId, {});
       assertQueueClear(episodes, reviewed);
       const nodesToRemove: string[] = [];
@@ -4652,13 +4896,25 @@ export class GraphologyStorage implements IGraphStorage {
 
   async clearAll(options: QueueClearOptions = {}): Promise<void> {
     const reviewed = QueueClearOptionsSchema.parse(options).allowQueued;
+    assertNoDeferredSidecar(this.persistPath, 'clear all');
     await this.runMutation(async () => {
+      // Re-checked under the store lock (see deleteEpisode).
+      assertNoDeferredSidecar(this.persistPath, 'clear all');
       const graph = await this.exportGraph();
       assertQueueClear(graph.episodes, reviewed);
       this.assertNoAutomaticOperationSourceDeletion(graph.episodes.map((episode) => episode.uuid));
       this.extractionEpoch = generateUuid();
       this.resetGraph();
     });
+  }
+
+  /**
+   * User-facing graph-only export boundary. Refuses while a deferred journal exists, because the graph alone would
+   * silently omit its data. Internal snapshot reads use exportGraph and are not affected.
+   */
+  async assertCompleteGraphExport(operation: string): Promise<void> {
+    this.assertLoaded();
+    assertNoDeferredSidecar(this.persistPath, operation);
   }
 
   async exportGraph(groupId?: string): Promise<GraphData> {
@@ -4926,7 +5182,11 @@ export class GraphologyStorage implements IGraphStorage {
     },
   ): Promise<T> {
     this.assertRecoveryReady();
-    const structuralGuardContext = options.autonomousPersonalCompletionV4
+    const ordinaryRead =
+      !options.captureRead &&
+      !options.autonomousPersonalCompletionV4 &&
+      !currentAutonomousPersonalExecutionScopeWorkV1();
+    let structuralGuardContext = options.autonomousPersonalCompletionV4
       ? {
           typedSyntaxWork: options.autonomousPersonalCompletionV4.typedSyntaxWork,
           check: options.autonomousPersonalCompletionV4.check,
@@ -4967,6 +5227,9 @@ export class GraphologyStorage implements IGraphStorage {
       } finally {
         lockWaitMs = performance.now() - lockStarted;
       }
+      // Mirror ordinary mutation accounting. Caller-owned deadlines are never renewed.
+      if (ordinaryRead)
+        structuralGuardContext = ordinaryAutonomousPersonalStructuralGuardContextV4();
       options.captureRead?.check();
       const refreshStarted = performance.now();
       refreshAttempted = true;
@@ -5426,13 +5689,18 @@ export class GraphologyStorage implements IGraphStorage {
   }
 
   private async loadFromDisk(): Promise<void> {
+    // A crashed lifecycle move can leave the graph file absent; never start from an empty graph then.
+    if (this.persistPath && lifecycleIntentPending(this.persistPath))
+      throw lifecycleIntentError(this.persistPath);
     if (!this.persistPath || !fs.existsSync(this.persistPath)) return;
 
-    const structuralGuardContext = ordinaryAutonomousPersonalStructuralGuardContextV4();
+    const scoped = currentAutonomousPersonalExecutionScopeWorkV1();
+    let structuralGuardContext = ordinaryAutonomousPersonalStructuralGuardContextV4();
     const releaseFileLock = await this.acquirePersistLock(
       currentAutonomousPersonalExecutionScopeWorkV1() ? structuralGuardContext.check : undefined,
     );
     try {
+      if (!scoped) structuralGuardContext = ordinaryAutonomousPersonalStructuralGuardContextV4();
       const { data, integrityVerified } = await this.readAndMigratePersistedDataUnderLock(
         undefined,
         undefined,
@@ -5762,6 +6030,8 @@ export class GraphologyStorage implements IGraphStorage {
         byteLength: bytes.length,
         digest,
         graph: snapshot,
+        // opened == afterValidation was checked above: the signature these bytes were verified under.
+        verifiedSignature: automaticClaimFileSignature(opened),
       };
       const counters = this.immutableReadCacheCountersV4;
       if (hit) counters.hits = Math.min(counters.hits + 1, Number.MAX_SAFE_INTEGER);
@@ -6029,6 +6299,8 @@ export class GraphologyStorage implements IGraphStorage {
         }
       } else await fs.promises.writeFile(tmpPath, payload, { encoding: 'utf-8', mode: 0o600 });
       onReplacementAttempted?.();
+      assertDeferredWorkerPersist(this, this.persistPath, payload, targetPath);
+      assertPersistLockOwned(this.persistLockOwnerV2, targetPath);
       await fs.promises.rename(tmpPath, targetPath);
       onReplaced?.();
       await fs.promises.chmod(targetPath, 0o600);
@@ -6196,71 +6468,10 @@ export class GraphologyStorage implements IGraphStorage {
 
   private async acquirePersistLock(check?: () => void): Promise<() => Promise<void>> {
     if (!this.persistPath) return async () => {};
-
-    const lockPath = `${this.persistPath}.lock`;
-    const startedAt = Date.now();
-
-    for (;;) {
-      check?.();
-      try {
-        const lockToken = generateUuid();
-        const handle = await fs.promises.open(lockPath, 'wx');
-        try {
-          check?.();
-          await handle.writeFile(
-            `${lockToken}\n${process.pid}\n${new Date().toISOString()}\n`,
-            'utf-8',
-          );
-        } catch (error) {
-          await handle.close().catch(() => {});
-          await fs.promises.rm(lockPath, { force: true }).catch(() => {});
-          throw error;
-        }
-        const heartbeat = setInterval(() => {
-          void handle.utimes(new Date(), new Date()).catch(() => {});
-        }, PERSIST_LOCK_HEARTBEAT_MS);
-        heartbeat.unref();
-        return async () => {
-          clearInterval(heartbeat);
-          await handle.close().catch(() => {});
-          try {
-            const activeToken = (await fs.promises.readFile(lockPath, 'utf-8')).split('\n')[0];
-            if (activeToken === lockToken) {
-              await fs.promises.rm(lockPath, { force: true });
-            }
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-          }
-        };
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') throw error;
-
-        check?.();
-        const lockIsStale = await this.isPersistLockStale(lockPath);
-        check?.();
-        if (lockIsStale) {
-          check?.();
-          await fs.promises.rm(lockPath, { force: true }).catch(() => {});
-          continue;
-        }
-
-        if (Date.now() - startedAt > PERSIST_LOCK_TIMEOUT_MS) {
-          throw new Error(`Timed out waiting for Engram storage lock: ${lockPath}`);
-        }
-
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        check?.();
-      }
-    }
-  }
-
-  private async isPersistLockStale(lockPath: string): Promise<boolean> {
-    try {
-      const stats = await fs.promises.stat(lockPath);
-      return Date.now() - stats.mtimeMs > PERSIST_LOCK_STALE_MS;
-    } catch {
-      return false;
-    }
+    return acquirePersistLockV2(this.persistLockOwnerV2, this.persistPath, check, {
+      timeoutMs: PERSIST_LOCK_TIMEOUT_MS,
+      staleMs: PERSIST_LOCK_STALE_MS,
+      heartbeatMs: PERSIST_LOCK_HEARTBEAT_MS,
+    });
   }
 }
